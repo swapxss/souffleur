@@ -1,0 +1,95 @@
+// Package install puts the shim into a Desktop CLI and takes it out again.
+// docs/design.md, "Install, upgrade, uninstall", is the contract.
+//
+// The exported names in this file are what the hook and the manager use; keep their
+// signatures. Implementation lives in the other files of this package.
+package install
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Op selects what Main does.
+type Op int
+
+const (
+	OpInstall Op = iota
+	OpUninstall
+)
+
+// Kinds of target.
+const (
+	KindDesktop = "desktop" // macOS: .../claude-code/<version>/<hash>/claude.app/Contents/MacOS/claude
+	KindSSH     = "ssh"     // Linux: $HOME/.claude/remote/ccd-cli/<name>
+)
+
+// Layouts recorded in .souffleur.json.
+const (
+	LayoutResign        = "resign"         // macOS, backed up byte for byte
+	LayoutResignAdopted = "resign-adopted" // macOS, found installed by an earlier tool, no byte backup
+	LayoutRename        = "rename"         // Linux SSH host
+)
+
+// Target is one place a CLI lives.
+type Target struct {
+	Kind string
+	Key  string // "<version>-<hash>" for desktop, the file name for ssh
+	Root string // desktop: .../claude-code/<version>/<hash>; ssh: the directory holding the file
+	App  string // desktop: <Root>/claude.app; ssh: ""
+	Exe  string // the path Desktop starts: .../MacOS/claude, or the ssh file
+}
+
+// Record is .souffleur.json.
+type Record struct {
+	V           int    `json:"v"`
+	Build       string `json:"build"`
+	Layout      string `json:"layout"`
+	InstalledAt string `json:"installedAt"`
+	Original    struct {
+		SHA256 string `json:"sha256"`
+	} `json:"original"`
+}
+
+// StepError says where an install, upgrade or uninstall stopped.
+type StepError struct {
+	Step string
+	Err  error
+}
+
+func (e *StepError) Error() string { return fmt.Sprintf("%s: %v", e.Step, e.Err) }
+func (e *StepError) Unwrap() error { return e.Err }
+
+// ErrBusy means another process holds this target's lock for longer than the wait.
+var ErrBusy = errors.New("another install holds the lock")
+
+// TargetForCLI maps the executable path of a running CLI (claude, claude.real, F or F.real)
+// to its target. ok is false for anything that is not a Desktop or SSH-host CLI.
+func TargetForCLI(exe string) (t Target, ok bool) { return targetForCLI(exe) }
+
+// Discover lists every target on this machine: Desktop version directories on macOS,
+// files in $HOME/.claude/remote/ccd-cli on Linux.
+func Discover() []Target { return discover() }
+
+// Installed reports what is installed in t: the record when .souffleur.json exists;
+// adopted is true when the shim layout is there without a record (an earlier tool).
+func (t Target) Installed() (rec Record, ok bool, adopted bool) { return t.installed() }
+
+// Install installs into t, or upgrades the shim when another build is installed.
+// self is the path of this binary. action is "installed", "upgraded" or "none".
+// Every step is written to out; a failure rolls back and returns a *StepError or ErrBusy.
+func Install(t Target, self string, out Writer) (action string, err error) {
+	return install(t, self, out)
+}
+
+// Uninstall restores t. A failure returns a *StepError or ErrBusy.
+func Uninstall(t Target, out Writer) error { return uninstall(t, out) }
+
+// Main runs the install and uninstall commands; args are what follows the command.
+func Main(op Op, args []string, stdout, stderr Writer) int { return mainCmd(op, args, stdout, stderr) }
+
+// Status prints what is installed where and the newest session reports.
+func Status(w Writer) int { return status(w) }
+
+// Doctor checks signatures, hashes, staged leftovers and locks; non-zero when it finds a problem.
+func Doctor(w Writer) int { return doctor(w) }
