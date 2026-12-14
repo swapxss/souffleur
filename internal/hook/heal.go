@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 const (

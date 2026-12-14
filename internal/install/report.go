@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/build"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 // staleLockAge is how long a held lock may last before doctor calls it stuck. An install

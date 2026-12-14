@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/install"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/marker"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/proc"
+	"github.com/swapxss/souffleur/internal/build"
+	"github.com/swapxss/souffleur/internal/config"
+	"github.com/swapxss/souffleur/internal/install"
+	"github.com/swapxss/souffleur/internal/marker"
+	"github.com/swapxss/souffleur/internal/proc"
 )
 
 // Values of the report's "action" field.

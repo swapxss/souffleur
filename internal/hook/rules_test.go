@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/install"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/marker"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/proc"
+	"github.com/swapxss/souffleur/internal/config"
+	"github.com/swapxss/souffleur/internal/install"
+	"github.com/swapxss/souffleur/internal/marker"
+	"github.com/swapxss/souffleur/internal/proc"
 )
 
 // hook#0: an install that fails the same way at every session used to be re-run in full

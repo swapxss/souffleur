@@ -11,10 +11,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/hook"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/install"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/shim"
+	"github.com/swapxss/souffleur/internal/build"
+	"github.com/swapxss/souffleur/internal/hook"
+	"github.com/swapxss/souffleur/internal/install"
+	"github.com/swapxss/souffleur/internal/shim"
 )
 
 const usage = `usage: souffleur <command>

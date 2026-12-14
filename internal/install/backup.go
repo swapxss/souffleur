@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 // manifest describes a bundle byte for byte: what install replaced and uninstall restores.

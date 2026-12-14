@@ -1,3 +1,3 @@
-module github.com/swapxss/souffleur--claude-code-prompt
+module github.com/swapxss/souffleur
 
 go 1.27

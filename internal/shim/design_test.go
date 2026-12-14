@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/marker"
+	"github.com/swapxss/souffleur/internal/config"
+	"github.com/swapxss/souffleur/internal/marker"
 )
 
 // staleMarker is what a CLI started from a Desktop session's Bash tool inherits; the shim must

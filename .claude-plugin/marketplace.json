@@ -9,11 +9,11 @@
       "version": "0.1.0",
       "author": { "name": "swapxss" },
       "license": "MIT",
-      "homepage": "https://github.com/swapxss/souffleur--claude-code-prompt",
+      "homepage": "https://github.com/swapxss/souffleur",
       "keywords": ["system-prompt", "prompt", "mod", "desktop", "vscode"],
       "source": {
         "source": "archive",
-        "url": "https://github.com/swapxss/souffleur--claude-code-prompt/releases/download/v0.1.0/souffleur-0.1.0.zip",
+        "url": "https://github.com/swapxss/souffleur/releases/download/v0.1.0/souffleur-0.1.0.zip",
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       }
     }

@@ -64,7 +64,7 @@ for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
 	# the host: only the source, the toolchain and these flags decide them.
 	CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOAMD64=v1 GOARM64=v8.0 GOTOOLCHAIN=local GOTELEMETRY=off \
 		"$go" build -trimpath -buildvcs=false \
-		-ldflags "-s -w -buildid= -X github.com/swapxss/souffleur--claude-code-prompt/internal/build.Version=$build" \
+		-ldflags "-s -w -buildid= -X github.com/swapxss/souffleur/internal/build.Version=$build" \
 		-o "$out" ./cmd/souffleur || die "go build for $os/$arch failed"
 	chmod 755 "$out"
 done

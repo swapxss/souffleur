@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 // Where Desktop keeps its CLIs. Variables so tests can point discovery into a temporary

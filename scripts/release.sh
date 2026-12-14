@@ -27,7 +27,7 @@ version=$1
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' ||
 	die "$version is not a version such as 0.1.1 or 0.2.0-rc.1"
 
-repo=https://github.com/swapxss/souffleur--claude-code-prompt
+repo=https://github.com/swapxss/souffleur
 manifest=plugin/.claude-plugin/plugin.json
 market=.claude-plugin/marketplace.json
 tag=v$version

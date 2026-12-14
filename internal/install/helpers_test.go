@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
+	"github.com/swapxss/souffleur/internal/build"
 )
 
 // fakeTools stands in for cp, codesign and the staged shim. Signing changes bytes the way

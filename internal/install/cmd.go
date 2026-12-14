@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 // selfExe is the path of this binary, the shim that install copies. A variable so tests can

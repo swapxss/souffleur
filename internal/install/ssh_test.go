@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
+	"github.com/swapxss/souffleur/internal/build"
 )
 
 func TestSSHInstallThenUninstallRestoresFile(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
-	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
+	"github.com/swapxss/souffleur/internal/build"
+	"github.com/swapxss/souffleur/internal/config"
 )
 
 // Actions written to state/installs.jsonl and returned by Install.

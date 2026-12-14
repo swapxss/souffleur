@@ -4,8 +4,8 @@
   "description": "Replaces the main body of Claude Code's system prompt with your own text in the terminal, background sessions, VS Code and the Desktop app, on macOS and Linux (not Windows: the SessionStart hook needs a POSIX sh).",
   "author": { "name": "swapxss" },
   "license": "MIT",
-  "homepage": "https://github.com/swapxss/souffleur--claude-code-prompt",
-  "repository": "https://github.com/swapxss/souffleur--claude-code-prompt",
+  "homepage": "https://github.com/swapxss/souffleur",
+  "repository": "https://github.com/swapxss/souffleur",
   "keywords": ["system-prompt", "prompt", "mod", "desktop", "vscode"],
   "engines": { "claude-code": ">=2.1.332" },
   "network": { "hosts": [] }
