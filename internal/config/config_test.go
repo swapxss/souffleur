@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -40,6 +41,39 @@ func TestReadSchema(t *testing.T) {
 		write(c.text)
 		if n, ok := ReadSchema(); ok != c.ok || (ok && n != c.n) {
 			t.Errorf("%q: %d %v, want %d %v", c.text, n, ok, c.n, c.ok)
+		}
+	}
+}
+
+// final#4: a schema file the reader refuses read as "not a schema I understand", which made
+// the shim pass through (why=schema) and the hook install nothing. Like every config file,
+// it reads as missing, that is 1.
+func TestReadSchemaRefusedFileIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(EnvDir, dir)
+	p := filepath.Join(dir, "schema")
+	for _, c := range []struct {
+		name string
+		make func() error
+	}{
+		{"a directory", func() error { return os.Mkdir(p, 0o755) }},
+		{"a FIFO", func() error { return syscall.Mkfifo(p, 0o644) }},
+		{"over MaxFile", func() error { return os.WriteFile(p, []byte("2"+strings.Repeat(" ", MaxFile)), 0o644) }},
+		{"a link to a device", func() error { return os.Symlink(os.DevNull, p) }},
+	} {
+		os.RemoveAll(p)
+		if err := c.make(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		done := make(chan [2]any, 1)
+		go func() { n, ok := ReadSchema(); done <- [2]any{n, ok} }()
+		select {
+		case got := <-done:
+			if got[0] != 1 || got[1] != true {
+				t.Errorf("%s: ReadSchema() = %v, %v; want 1, true (missing)", c.name, got[0], got[1])
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: ReadSchema blocked", c.name)
 		}
 	}
 }

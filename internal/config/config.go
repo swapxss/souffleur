@@ -94,16 +94,14 @@ func ReadFile(path string) (b []byte, ok bool) {
 }
 
 // ReadSchema returns the schema number in the "schema" file: 1 when the file is missing
-// or holds only whitespace (an empty file is easy to create without meaning anything),
-// ok=false when it holds anything other than one integer or cannot be read.
+// or holds only whitespace (an empty file is easy to create without meaning anything).
+// Whatever ReadFile refuses (a directory, a FIFO, a device, a file over MaxFile, one that
+// cannot be opened) reads as missing too, as every config file does. ok is false only for a
+// regular file whose text is not one integer.
 func ReadSchema() (n int, ok bool) {
-	p := Path("schema")
-	if _, err := os.Lstat(p); os.IsNotExist(err) {
+	b, read := ReadFile(Path("schema"))
+	if !read {
 		return 1, true
-	}
-	b, ok := ReadFile(p)
-	if !ok {
-		return 1, false
 	}
 	text := strings.TrimSpace(string(b))
 	if text == "" {
