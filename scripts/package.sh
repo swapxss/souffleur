@@ -4,8 +4,9 @@
 #
 # The zip is reproducible, so the release workflow can rebuild it from the tag and compare its
 # hash with the one in .claude-plugin/marketplace.json:
-#   1. Contents: the files under plugin/ that git tracks or would track, without tests, editor
-#      config and the engine's generated types, plus the four binaries and BUILD from dist/.
+#   1. Contents: the files under plugin/ that git tracks or would track, without tests and their
+#      testdata/, editor config and the engine's generated types, plus the four binaries and BUILD
+#      from dist/.
 #   2. Every entry has the same time (2026-01-01 00:00 UTC) and a fixed mode: 755 for
 #      directories, launch.sh and the binaries, 644 for everything else.
 #   3. Entries are sorted bytewise, and zip -X leaves out uid, gid and extended timestamps.
@@ -37,7 +38,7 @@ git ls-files --cached --others --exclude-standard -- plugin >"$work/list" || die
 while IFS= read -r path; do
 	rel=${path#plugin/}
 	case $rel in
-	*.test.ts | tsconfig.json | .gitignore | */.gitignore | dist/* | .claude-plugin/types/*) continue ;;
+	*.test.ts | testdata/* | */testdata/* | tsconfig.json | .gitignore | */.gitignore | dist/* | .claude-plugin/types/*) continue ;;
 	esac
 	# A tracked file deleted from the working tree is listed but not there.
 	if [ -f "plugin/$rel" ]; then

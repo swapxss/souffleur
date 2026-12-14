@@ -19,6 +19,7 @@ import {
   USAGE,
   type StatusFacts,
 } from './register.js'
+import { HOOK_MARKER_NONE, HOOK_REPORT } from './testdata/hook-report.js'
 
 // The tests play Claude Code: an engine that composes a fixed prompt, an environment, a clock
 // and a file system in memory. The config directory is /cfg unless a test says otherwise.
@@ -152,20 +153,15 @@ const record = (files: Map<string, string>, session = 'sess-1') => {
 
 const run = async ($: any, args: string) => (await $.command.run({ command: 'souffleur', args })).text as string
 
-const REPORT = {
-  v: 1,
-  at: '2026-12-14T05:00:00Z',
-  build: '0.1.0+3c91ecc',
-  source: 'startup',
-  surface: 'desktop',
-  cli: '/x/claude-code/2.1.345/e2e7c90ab5e3/claude.app/Contents/MacOS/claude.real',
-  key: '2.1.345-e2e7c90ab5e3',
-  marker: { present: true, state: 'ours', valid: true, pid: 4242, build: '0.1.0+3c91ecc', mode: 'rewrite', why: 'ok', sameDir: true },
-  action: 'none',
-  step: '',
-  error: '',
-  ms: 12,
-}
+// Every report here starts from what the hook writes (testdata/hook-report.ts, which
+// internal/hook's TestReportFixture checks against the hook itself), and a marker is always one
+// of the shapes the hook writes: ours, none, or another state with the marker's own values.
+const REPORT = HOOK_REPORT
+const NO_MARKER = HOOK_MARKER_NONE
+// The marker of a report whose hook failed before it found the CLI: no state.
+const NO_CLI_MARKER = { ...HOOK_MARKER_NONE, state: '' }
+// A marker as the hook writes it for a shim that sets no dir (one older than the key).
+const { sameDir: _sameDir, ...MARKER_WITHOUT_DIR } = HOOK_REPORT.marker
 
 const reportFile = (over: Record<string, unknown> = {}, session = 'sess-1'): Files => ({
   [`${DIR}/state/sessions/${session}.json`]: JSON.stringify({ ...REPORT, ...over }),
@@ -610,12 +606,24 @@ test('session.start still registers /souffleur when old records cannot be pruned
   expect(files.size).toBeGreaterThanOrEqual(200)
 })
 
-test('staleRecords lists the records past the newest few, only .json files, never the spared one', () => {
+test('staleRecords keeps keep - 1 others and the spared one, only .json files, never the spared one', () => {
   const entry = (name: string, mtimeMs: number, kind: 'file' | 'dir' = 'file') => ({ name, kind, size: 1, mtimeMs, isLink: false })
   const entries = [entry('a.json', 3), entry('b.json', 1), entry('c.json', 2), entry('d.tmp', 0), entry('e.json', 0, 'dir')]
-  expect(staleRecords(entries, 2)).toEqual(['b.json'])
+  expect(staleRecords(entries, 3)).toEqual(['b.json'])
   expect(staleRecords(entries, 5)).toEqual([])
-  expect(staleRecords(entries, 1, 'b.json')).toEqual(['c.json'])
+  expect(staleRecords(entries, 2, 'b.json')).toEqual(['c.json'])
+  expect(staleRecords(entries, 2, 'a.json')).toEqual(['b.json'])
+})
+
+// Nit 9 of the final review: the mod kept 200 others plus the current session's record, one more
+// than the hook's prune, which keeps 199 others plus the current one.
+test('staleRecords leaves 200 records with the current one, as the hook does', () => {
+  const entries = Array.from({ length: 206 }, (_, i) => ({ name: `s${i}.json`, kind: 'file' as const, size: 1, mtimeMs: i, isLink: false }))
+  // The current session's record is the oldest of all, and still stays.
+  const stale = staleRecords(entries, 200, 's0.json')
+  expect(stale).toHaveLength(206 - 200)
+  expect(stale).not.toContain('s0.json')
+  expect(entries.length - stale.length).toBe(200)
 })
 
 // ---- /souffleur subcommands ----------------------------------------------------------------------
@@ -930,26 +938,26 @@ test('status explains a Desktop session whose report is missing', async ($, on) 
 })
 
 test('status shows where a Desktop install failed', async ($, on) => {
-  host(on, { files: reportFile({ action: 'failed', step: 'seal', error: 'codesign: exit 1', marker: { present: false, state: 'none', valid: false } }) })
+  host(on, { files: reportFile({ action: 'failed', step: 'seal', error: 'codesign: exit 1', marker: NO_MARKER }) })
   const out = await run($, 'status')
   expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: failed at seal: codesign: exit 1')
   expect(out).toContain('Shim: not in use for this session')
 })
 
 test('status tells an opted-out Desktop session how to opt in', async ($, on) => {
-  host(on, { files: reportFile({ action: 'no-consent', marker: { present: false, state: 'none', valid: false } }) })
+  host(on, { files: reportFile({ action: 'no-consent', marker: NO_MARKER }) })
   expect(await run($, 'status')).toContain('/souffleur desktop on opts in')
 })
 
 test('status for a terminal session', async ($, on) => {
-  host(on, { files: reportFile({ surface: 'other', cli: '/usr/local/bin/claude', key: '', marker: { present: false, state: 'none', valid: false } }) })
+  host(on, { files: reportFile({ surface: 'other', cli: '/usr/local/bin/claude', key: '', marker: NO_MARKER }) })
   const out = await run($, 'status')
   expect(out).toContain("Hook: ran; this CLI is not the Desktop app's, so there is nothing to install")
   expect(out).not.toContain('Shim:')
 })
 
 test('status for an SSH host without the shim says to install it there', async ($, on) => {
-  host(on, { files: reportFile({ surface: 'ssh', key: 'claude-2.1.345', marker: { present: false, state: 'none', valid: false } }) })
+  host(on, { files: reportFile({ surface: 'ssh', key: 'claude-2.1.345', marker: NO_MARKER }) })
   expect(await run($, 'status')).toContain('Hook: Desktop over SSH CLI claude-2.1.345: the shim is not installed on this host; run `souffleur install` there')
 })
 
@@ -964,7 +972,7 @@ test('status with off set and an uninstall pending: the restore still happens', 
     files: {
       [`${DIR}/off`]: '',
       [`${DIR}/uninstall`]: '',
-      ...reportFile({ action: 'off', marker: { present: false, state: 'none', valid: false } }),
+      ...reportFile({ action: 'off', marker: NO_MARKER }),
     },
   })
   const out = await run($, 'status')
@@ -1014,7 +1022,7 @@ test('formatStatus: build header, blank and unreadable files', () => {
 
 // Finding contract#4: the marker states in words.
 test('formatStatus: an inherited marker, and a shim older than the plugin', () => {
-  expect(formatStatus(withReport({ marker: { present: true, state: 'inherited', valid: false, build: 'x' } }))).toContain(
+  expect(formatStatus(withReport({ marker: { ...REPORT.marker, state: 'inherited', valid: false, pid: 390 } }))).toContain(
     "Shim: not in use; the marker in this CLI's environment was inherited from the process that started it",
   )
   expect(formatStatus(withReport({ marker: { ...REPORT.marker, build: '0.0.9+aaaaaaa' } }))).toContain(
@@ -1023,25 +1031,29 @@ test('formatStatus: an inherited marker, and a shim older than the plugin', () =
 })
 
 test('formatStatus: a newer shim with an unknown marker protocol is not called inherited, and the error shows', () => {
-  // As the hook writes it: the protocol number is in the error, not in the marker.
+  // As the hook writes it: the marker's own v, and the reason in the error.
   const out = formatStatus(
     withReport({
-      marker: { present: true, state: 'unknown-protocol', valid: false, pid: 4242, build: '9.0.0+fffffff', mode: 'rewrite', why: 'ok', sameDir: false },
+      marker: { ...REPORT.marker, state: 'unknown-protocol', valid: false, v: 2, build: '9.0.0+fffffff' },
       error: 'the shim speaks marker protocol v=2; this build understands v=1 and leaves it alone (update the plugin)',
     }),
   )
   expect(out).not.toContain('inherited')
   expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: left alone\n  the shim speaks marker protocol v=2;')
-  expect(out).toContain('Shim: a newer shim with a marker protocol this build does not know runs this session, and souffleur leaves it alone; update the plugin')
-  // A report that carries the number names it on the shim line too.
-  expect(formatStatus(withReport({ marker: { present: true, state: 'unknown-protocol', v: 3 } }))).toContain('a newer shim with marker protocol v=3 runs')
+  expect(out).toContain('Shim: a newer shim with marker protocol v=2 runs this session, and souffleur leaves it alone; update the plugin')
+  // A report from a hook that did not write v yet.
+  const { v: _v, ...withoutV } = REPORT.marker
+  expect(formatStatus(withReport({ marker: { ...withoutV, state: 'unknown-protocol', valid: false } }))).toContain(
+    'a newer shim with a marker protocol this build does not know runs',
+  )
 })
 
 test('formatStatus: a newer shim with a newer config schema', () => {
-  const out = formatStatus(withReport({ marker: { present: true, state: 'newer-schema', valid: false, schema: 2 } }))
+  const out = formatStatus(withReport({ marker: { ...REPORT.marker, state: 'newer-schema', valid: false, schema: 2, build: '9.0.0+fffffff' } }))
   expect(out).toContain('Shim: a newer shim that understands a newer config schema (2) runs this session')
 })
 
+// A report from a hook older than marker states, deliberately not in the current shape.
 test('formatStatus: a report from before marker states falls back on present and valid', () => {
   expect(formatStatus(withReport({ marker: { present: true, valid: false } }))).toContain('was inherited')
   expect(formatStatus(withReport({ marker: { present: true, valid: true, build: '0.1.0+3c91ecc', mode: 'rewrite', why: 'ok' } }))).toContain(
@@ -1055,11 +1067,20 @@ test('formatStatus: the shim reads another config directory', () => {
   )
 })
 
+// Finding 3 of the final review: for a marker without dir (a shim older than the key) the hook
+// wrote sameDir false, and the mod warned about another config directory. The hook now leaves
+// sameDir out, and the mod warns only on an explicit false.
+test('formatStatus: a marker without dir says nothing about the config directory', () => {
+  const out = formatStatus(withReport({ marker: MARKER_WITHOUT_DIR }))
+  expect(out).toContain('Shim: build 0.1.0+3c91ecc, mode rewrite (ok)')
+  expect(out).not.toContain('another config directory')
+})
+
 // Finding contract#5: the error shows whatever the action, prefixed with its step.
 test('formatStatus: gave-up shows the error that names the file to delete', () => {
   const out = formatStatus(
     withReport({
-      marker: { present: false, state: 'none', valid: false },
+      marker: NO_MARKER,
       action: 'gave-up',
       step: 'give-up-rule',
       error: 'something keeps undoing the install (delete /cfg/state/heal/2.1.345-e2e7c90ab5e3.json to try again)',
@@ -1070,29 +1091,37 @@ test('formatStatus: gave-up shows the error that names the file to delete', () =
 })
 
 test('formatStatus: an error with action none or uninstalled shows too', () => {
-  expect(formatStatus(withReport({ error: 'the schema file says 3; this build understands 1' }))).toContain(
-    'nothing to do\n  the schema file says 3; this build understands 1',
-  )
+  const schema = '/cfg/schema does not hold a config schema this build understands (up to 1); a newer souffleur wrote it'
+  expect(formatStatus(withReport({ error: schema }))).toContain(`nothing to do\n  ${schema}`)
   expect(formatStatus(withReport({ action: 'uninstalled', step: 'remove-uninstall-file', error: 'EACCES' }))).toContain(
     'restored the CLI of this Desktop version\n  remove-uninstall-file: EACCES',
   )
 })
 
-test('formatStatus: installing means the hook was stopped mid-install', () => {
-  expect(formatStatus(withReport({ action: 'installing', step: 'backup' }))).toContain('the hook was stopped mid-install')
+// Gap 6 of the final review: the provisional report's step (install, upgrade or uninstall, the
+// only ones the hook writes there) was never shown.
+test('formatStatus: installing names what the hook was stopped in', () => {
+  for (const step of ['install', 'upgrade', 'uninstall']) {
+    const out = formatStatus(withReport({ action: 'installing', step }))
+    expect(out).toContain(`Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: the hook was stopped mid-${step}; the next Desktop session tries again`)
+    expect(out).not.toContain(`${step}: `)
+  }
+  // A note the provisional report already carried shows without the step in front.
+  const out = formatStatus(withReport({ action: 'installing', step: 'upgrade', error: 'the shim reads another config directory' }))
+  expect(out).toContain('stopped mid-upgrade; the next Desktop session tries again\n  the shim reads another config directory')
 })
 
 // Finding contract#6: a failure before the CLI was classified is a failure.
 test('formatStatus: a hook that failed before it classified the CLI says where it failed', () => {
   const out = formatStatus(
-    withReport({ surface: '', cli: '', key: '', marker: { present: false, valid: false }, action: 'failed', step: 'find-cli', error: 'pid 498: /bin/ps: no answer within 2s' }),
+    withReport({ surface: '', cli: '', key: '', marker: NO_CLI_MARKER, action: 'failed', step: 'find-cli', error: 'pid 498: /bin/ps: no answer within 2s' }),
   )
   expect(out).not.toContain("this CLI is not the Desktop app's")
   expect(out).toContain('Hook: failed at find-cli: pid 498: /bin/ps: no answer within 2s')
 })
 
 test('formatStatus: a report without a surface that did not fail still says what the hook did', () => {
-  const out = formatStatus(withReport({ surface: '', cli: '', key: '', marker: { present: false, valid: false }, action: 'off' }))
+  const out = formatStatus(withReport({ surface: '', cli: '', key: '', marker: NO_CLI_MARKER, action: 'off' }))
   expect(out).toContain('Hook: souffleur is off, so the hook installs and upgrades nothing')
   expect(out).not.toContain('Shim:')
 })

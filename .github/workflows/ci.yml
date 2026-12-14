@@ -55,6 +55,10 @@ jobs:
           node-version: 24
       - run: npm install --global "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - run: claude --version
+      # claude plugin validate passes a SessionStart hook outside the "hooks" wrapper, which
+      # Claude Code then drops; this checks hooks.json's shape (jq is on the runner).
+      - name: hooks.json
+        run: sh scripts/test-manifest.sh
       - run: claude plugin validate .
       - run: claude plugin validate plugin
       - run: claude plugin test plugin

@@ -391,14 +391,14 @@ async function writeRecord($: Api, path: string, id: string, rec: Omit<ComposeRe
   }
 }
 
-// The names of the records past the newest `keep`, oldest last; `spare` is never among them.
+// The records to delete so that `keep` remain counting `spare`, the current session's, which is
+// never among them however old: the newest keep - 1 others stay, as the hook's prune keeps them.
 export const staleRecords = (entries: readonly FsEntry[], keep: number, spare = ''): string[] =>
   entries
-    .filter(f => f.kind === 'file' && f.name.endsWith('.json'))
+    .filter(f => f.kind === 'file' && f.name.endsWith('.json') && f.name !== spare)
     .sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : 1))
-    .slice(keep)
+    .slice(Math.max(0, keep - 1))
     .map(f => f.name)
-    .filter(name => name !== spare)
 
 async function pruneRecords($: Api, dir: string, id: string): Promise<void> {
   for (const name of staleRecords(await listDir($, dir), KEEP_RECORDS, id === '' ? '' : `${id}.json`)) {
@@ -660,7 +660,6 @@ const ACTIONS: Record<string, string> = {
   off: 'souffleur is off, so the hook installs and upgrades nothing (a pending /souffleur desktop off still restores)',
   'no-consent': 'the shim is not installed because Desktop is not opted in; /souffleur desktop on opts in',
   spare: 'this session started before the shim was installed (Desktop keeps one CLI ready); the next one runs through it',
-  installing: 'the hook was stopped mid-install; the next Desktop session tries again',
   installed: 'installed the shim; sessions started from now on run through it',
   upgraded: 'upgraded the shim; sessions started from now on run the new build',
   uninstalled: 'restored the CLI of this Desktop version',
@@ -691,7 +690,8 @@ const markerLines = (report: Record<string, unknown>): string[] => {
     case 'ours': {
       const build = str(m.build)
       const older = build !== '' && build !== str(report.build) ? `; the plugin is at ${str(report.build)}` : ''
-      // The hook's error, shown above, names the two directories when they differ.
+      // The hook's error, shown above, names the two directories when they differ. A marker
+      // without dir (a shim older than the key) gives no sameDir, and nothing is said.
       const elsewhere =
         m.sameDir === false
           ? '; it reads another config directory than this session (SOUFFLEUR_DIR reaches it only from the environment Desktop starts with)'
@@ -726,13 +726,18 @@ const hookLines = (f: StatusFacts): string[] => {
   if (action === 'failed') {
     return [`Hook:${where} failed at ${step || 'an unnamed step'}: ${error || 'no message'}`, ...(desktop ? markerLines(r) : [])]
   }
-  const errorLines = error === '' ? [] : [`  ${step === '' ? '' : `${step}: `}${error}`]
+  // A provisional report's step is what the hook was about to run, which the action line names.
+  const prefix = step === '' || action === 'installing' ? '' : `${step}: `
+  const errorLines = error === '' ? [] : [`  ${prefix}${error}`]
   if (surface === 'other') return ["Hook: ran; this CLI is not the Desktop app's, so there is nothing to install", ...errorLines]
-  return [`Hook:${where} ${actionWords(action, surface, markerState(obj(r.marker)))}`, ...errorLines, ...(desktop ? markerLines(r) : [])]
+  return [`Hook:${where} ${actionWords(action, surface, markerState(obj(r.marker)), step)}`, ...errorLines, ...(desktop ? markerLines(r) : [])]
 }
 
 // What the hook did, in words; `none` says why there was nothing to do where the marker tells.
-const actionWords = (action: string, surface: string, marker: string): string => {
+// `installing` is a provisional report: its step is the install, upgrade or uninstall the hook was
+// stopped in.
+const actionWords = (action: string, surface: string, marker: string, step: string): string => {
+  if (action === 'installing') return `the hook was stopped mid-${step || 'install'}; the next Desktop session tries again`
   if (action !== 'none') return ACTIONS[action] ?? `action ${action || 'unknown'}`
   if (marker === 'unknown-protocol' || marker === 'newer-schema') return 'left alone'
   // An SSH host is set up by hand, so the hook never installs there.
