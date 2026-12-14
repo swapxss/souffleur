@@ -39,7 +39,8 @@ func Filter() {
 	s.rec.Mode, s.rec.Why = modeRewrite, whyOK
 	parent := s.rec.Pid
 
-	end := make(chan string, 2)
+	end := make(chan string, 3)
+	notifyParentDeath(parent, end)
 	go func() { end <- s.pump(os.Stdin, os.Stdout) }()
 	go watchParent(parent, end)
 	s.finish(<-end)

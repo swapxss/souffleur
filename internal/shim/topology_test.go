@@ -221,7 +221,17 @@ func TestConfigReadsNeverBlock(t *testing.T) {
 		setup func(r *rig)
 		want  func(r *rig, out [][]byte) bool // the initialize line as the CLI got it
 	}{
-		{"schema FIFO", func(r *rig) { fifo(r, "schema") }, nil},
+		// final#4: a schema file the reader refuses is missing, that is 1, so the line is
+		// rewritten; it used to read as a schema this build does not know and pass through.
+		{"schema FIFO", func(r *rig) { fifo(r, "schema") }, func(r *rig, out [][]byte) bool {
+			return reqOf(t, out[0])["appendSystemPrompt"] == "MINE\n" && strings.Contains(r.marker(), ";why=ok;")
+		}},
+		{"schema a directory", func(r *rig) { must(t, os.Mkdir(r.confPath("schema"), 0o755)) }, func(r *rig, out [][]byte) bool {
+			return reqOf(t, out[0])["appendSystemPrompt"] == "MINE\n" && strings.Contains(r.marker(), ";why=ok;")
+		}},
+		{"schema too large", func(r *rig) { r.write("schema", "2"+strings.Repeat(" ", config.MaxFile)) }, func(r *rig, out [][]byte) bool {
+			return reqOf(t, out[0])["appendSystemPrompt"] == "MINE\n" && strings.Contains(r.marker(), ";why=ok;")
+		}},
 		{"subagent-append.md FIFO", func(r *rig) { fifo(r, "subagent-append.md") }, func(r *rig, out [][]byte) bool {
 			_, has := reqOf(t, out[0])["appendSubagentSystemPrompt"]
 			return !has && r.gate() == "__unset__" && reqOf(t, out[0])["appendSystemPrompt"] == "MINE\n"
@@ -286,6 +296,41 @@ func TestRotationKeepsDotOneWithTwoWriters(t *testing.T) {
 	if lost > 0 {
 		t.Errorf("rotation lost the old file or a new line in %d of %d trials", lost, trials)
 	}
+}
+
+// final#7: the log lock is waited for at most logLockWait. A process that does not get it in
+// time (another one stopped while holding it) appends without it and leaves rotation to the
+// holder, so a log never holds a session up; the price is that such a line can land in a file
+// another process is renaming away.
+func TestLogAppendsWithoutTheLockAfterTheWait(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "log")
+	must(t, os.MkdirAll(logDir, 0o755))
+	full := strings.Repeat("o", logLimit-10) + "\n" // logLimit-9 bytes: the 18-byte line below takes it past the limit
+	must(t, os.WriteFile(filepath.Join(logDir, "shim.log"), []byte(full), 0o644))
+	// Another holder: flock locks belong to an open file, so a second open conflicts even in
+	// this process.
+	held, err := os.OpenFile(filepath.Join(logDir, ".lock"), os.O_RDWR|os.O_CREATE, 0o644)
+	must(t, err)
+	defer held.Close()
+	must(t, syscall.Flock(int(held.Fd()), syscall.LOCK_EX))
+
+	s := &shim{dir: dir}
+	start := time.Now()
+	s.appendLog("shim.log", []byte("a longer new line\n"))
+	took := time.Since(start)
+	check(t, "waited for the lock, then went on without it", took >= logLockWait && took < logLockWait+2*time.Second, took)
+	cur, _ := os.ReadFile(filepath.Join(logDir, "shim.log"))
+	check(t, "the line was appended", string(cur) == full+"a longer new line\n", len(cur))
+	_, statErr := os.Lstat(filepath.Join(logDir, "shim.log.1"))
+	check(t, "no rotation without the lock", os.IsNotExist(statErr), statErr)
+
+	// Once the lock is free again, the next append takes it and rotates.
+	must(t, held.Close())
+	s.appendLog("shim.log", []byte("after\n"))
+	dot1, _ := os.ReadFile(filepath.Join(logDir, "shim.log.1"))
+	cur, _ = os.ReadFile(filepath.Join(logDir, "shim.log"))
+	check(t, "the holder of the lock rotates", string(dot1) == full+"a longer new line\n" && string(cur) == "after\n", len(dot1), string(cur))
 }
 
 // appendHelperEnv makes the test binary one writer of TestRotationAcrossProcesses (runTests).
