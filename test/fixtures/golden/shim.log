@@ -7,4 +7,4 @@ initialize.sdkMcpServerManifests dropped ["Browser Helper", "computer-use"]
 claim_session.append_system_prompt 201ch sha=771f05fa175b replaced -> 206ch sha=a02c0769931a carried ["## You are a session started from another session"]
 claim_session.sdk_mcp_servers dropped ["computer-use"]
 mcp_set_servers.servers dropped ["Browser Helper", "computer-use"]
-exit 0
+end: stdin closed

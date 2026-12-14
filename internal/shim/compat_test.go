@@ -2,8 +2,9 @@ package shim
 
 // TestCompatNN is section NN of test_shim.py, the 79-assertion suite of the shim this package
 // replaces; each check label translates the original one. Where design.md moved a file (logs
-// under log/, originals/latest.md) or changed a rule (the subagent gate is opt-in), the
-// assertion follows the new contract and its comment says what changed.
+// under log/, originals/latest.md) or changed a rule (the subagent gate is opt-in, the CLI is
+// exec'd instead of spawned), the assertion follows the new contract and its comment says what
+// changed.
 
 import (
 	"fmt"
@@ -137,15 +138,17 @@ func TestCompat06Off(t *testing.T) {
 	check(t, "off: unchanged", string(r.got()) == string(data))
 }
 
-// 7. Stream mode passes the exit code through.
+// 7. Stream mode passes the exit code through. The shim no longer mirrors it: the process Desktop
+// started is the CLI itself, so this is the CLI's own status.
 func TestCompat07StreamExitCode(t *testing.T) {
 	r := newRig(t, "claude").mkconf()
 	res := r.run(stream, lines(userLine), false, "FAKE_EXIT=5")
 	check(t, "stream: exit code passes through", res.code == 5, res.code)
 }
 
-// 8. SIGTERM goes to the child, and the child's exit code comes back.
-func TestCompat08SigtermForwarded(t *testing.T) {
+// 8. SIGTERM reaches the CLI, and the CLI's exit code comes back. It was forwarded by the shim to
+// its child; now the pid Desktop signals is the CLI's, so the signal arrives without help.
+func TestCompat08SigtermReachesCLI(t *testing.T) {
 	r := newRig(t, "claude").mkconf()
 	cmd := r.command(r.bin, stream, "FAKE_MODE=wait")
 	stdin, err := cmd.StdinPipe()
@@ -153,25 +156,27 @@ func TestCompat08SigtermForwarded(t *testing.T) {
 	start := time.Now()
 	must(t, cmd.Start())
 	stdin.Write(lines(userLine))
-	time.Sleep(500 * time.Millisecond)
+	pid, _ := r.waitPids()
 	cmd.Process.Signal(syscall.SIGTERM)
 	res := r.wait(cmd, start, 10*time.Second)
-	check(t, "SIGTERM: child received it", exists(r.out+"/sig"))
+	check(t, "SIGTERM: the signalled pid is the CLI's", pid == cmd.Process.Pid, pid, " ", cmd.Process.Pid)
+	check(t, "SIGTERM: CLI received it", exists(r.out+"/sig"))
 	check(t, "SIGTERM: exit code 143", res.code == 143, res.code)
 }
 
-// 9. The child leaves first while stdin is still open: the shim follows at once.
+// 9. The CLI leaves first while stdin is still open. It was the shim that had to follow its child
+// at once; now the CLI is the process itself, and what must follow is the filter.
 func TestCompat09ChildExitsFirst(t *testing.T) {
 	r := newRig(t, "claude").mkconf()
 	cmd := r.command(r.bin, stream, "FAKE_MODE=early")
-	stdin, err := cmd.StdinPipe()
-	must(t, err)
+	r.openStdin(cmd) // held open past Wait, as Desktop may
 	start := time.Now()
 	must(t, cmd.Start())
+	cmd.Stdin.(*os.File).Close()
 	res := r.wait(cmd, start, 5*time.Second)
-	check(t, "child exits first: shim follows", res.code == 9, res.code)
+	check(t, "child exits first: its exit code", res.code == 9, res.code)
 	check(t, "child exits first: within 1 second", res.took < time.Second, res.took)
-	stdin.Close()
+	check(t, "child exits first: the filter follows within 2 seconds", waitGone(r.filterPid(), 2*time.Second))
 }
 
 // 10. Throughput: 50 MB of lines that are not rewritten.
@@ -456,7 +461,7 @@ func TestCompat26VersionNamedFile(t *testing.T) {
 	sent := splitLines(r.got())
 	check(t, "version name: rewrite finds the original", res.code == 0 && len(sent) >= 2, res.code)
 	check(t, "version name: replaced", reqOf(t, sent[0])["appendSystemPrompt"] == "MINE\n", string(sent[0]))
-	check(t, "version name: start logged", strings.Contains(r.log(), "start child="), r.log())
+	check(t, "version name: start logged", strings.Contains(r.log(), "start filter="), r.log())
 
 	r = newRig(t, ver).mkconf()
 	res = r.run([]string{"--version"}, nil, false, "FAKE_EXIT=4")

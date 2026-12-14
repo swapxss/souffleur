@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
 )
 
 // keepOriginals is how many <sha12>.md and subagent-<sha12>.md files originals/ keeps.
@@ -26,20 +28,16 @@ func isDir(path string) bool {
 	return err == nil && fi.IsDir()
 }
 
-func isRegular(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && fi.Mode().IsRegular()
-}
-
-// readText reads a config file as UTF-8 text the way the Swift original's
-// String(contentsOfFile:encoding: .utf8) did: missing, unreadable or not valid UTF-8 → not ok;
-// a leading BOM is dropped.
+// readText reads a config file as UTF-8 text through config.ReadFile, so a FIFO, a device or a
+// huge file reads as missing instead of holding up the session; a leading BOM is dropped there.
+// Not valid UTF-8 is not ok either, the way the Swift original's
+// String(contentsOfFile:encoding: .utf8) refused it.
 func (s *shim) readText(name string) (string, bool) {
-	b, err := os.ReadFile(s.path(name))
-	if err != nil || !utf8.Valid(b) {
+	b, ok := config.ReadFile(s.path(name))
+	if !ok || !utf8.Valid(b) {
 		return "", false
 	}
-	return strings.TrimPrefix(string(b), bom), true
+	return string(b), true
 }
 
 // saveOriginal keeps what Desktop sent: originals/<prefix><sha>.md once, and

@@ -4,23 +4,28 @@
 // Desktop starts the CLI with --input-format stream-json and sends its system-prompt additions
 // as control_request messages on stdin, which the CLI appends after the mod's prompt.compose has
 // run, out of the mod's reach. So the shim sits where the CLI binary was (the real one renamed
-// next to it), starts the real CLI as a child with stdout and stderr passed straight through, and
-// forwards stdin line by line. Only initialize, claim_session and mcp_set_servers are parsed and
-// rewritten (transform.go); every other line is forwarded byte for byte, and any failure falls
-// back to forwarding the line unchanged.
+// next to it) and always ends by exec'ing the real CLI: the CLI keeps the pid Desktop started,
+// receives Desktop's signals itself and exits with its own status.
+//
+// To rewrite, the shim first starts a filter (its own binary again, SOUFFLEUR_FILTER=1) that
+// reads Desktop's stdin and writes into a pipe, and hands the pipe's read end to the CLI as its
+// stdin. The filter forwards stdin line by line; only initialize, claim_session and
+// mcp_set_servers are parsed and rewritten (transform.go); every other line is forwarded byte for
+// byte, and any failure falls back to forwarding the line unchanged.
 //
 // Everything else (not a stream-json session, no config directory, the off switch, a config
-// schema newer than this build) execs the real CLI directly. On every path the real CLI finds
-// SOUFFLEUR_SHIM in its environment saying which one was taken.
+// schema newer than this build, a filter that cannot be started) execs the real CLI with stdin
+// untouched. On every path the real CLI finds SOUFFLEUR_SHIM in its environment saying which one
+// was taken.
 package shim
 
 import (
-	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -31,6 +36,16 @@ import (
 )
 
 const gateVar = "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT"
+
+// FilterEnv set to "1" makes the binary the filter (docs/design.md, "Parts"). Only the filter's
+// environment carries it: the shim removes it from its own, so the CLI and everything the CLI
+// starts never see it.
+const FilterEnv = "SOUFFLEUR_FILTER"
+
+// filterRecordEnv hands the filter what the shim decided before it exec'd the CLI (the real
+// path, the gate, the CLI's pid), as the JSON of a Record. Like FilterEnv it is never in the
+// CLI's environment.
+const filterRecordEnv = "SOUFFLEUR_FILTER_RECORD"
 
 // Marker modes and reasons (docs/design.md, "The marker").
 const (
@@ -45,47 +60,61 @@ const (
 	whySpawnFailed = "spawn-failed"
 )
 
-// FindReal decides the personality (docs/design.md, "Parts"): self is the shim when a regular
-// file <self>.real exists, or when its base name is not "souffleur" and <its directory>/claude.real
-// exists. The first rule covers both layouts, Desktop's bundled CLI (claude -> claude.real) and an
-// SSH host's one file per version (2.1.345-abc -> 2.1.345-abc.real); the second is the name every
-// earlier shim used, and the name check keeps the manager a manager wherever it is unpacked.
+// FindReal decides whether self is the shim and where its real CLI is (docs/design.md, "Parts"):
+// a binary named "souffleur" never is; any other is when a regular file <self>.real, or
+// <its directory>/claude.real, exists and is not self. The first name covers both layouts,
+// Desktop's bundled CLI (claude -> claude.real) and an SSH host's one file per version
+// (2.1.345-abc -> 2.1.345-abc.real); the second is the name every earlier shim used, and lets the
+// installer's preflight run claude.staged. A candidate that is the same file as self (a link back
+// to the shim, or the shim itself running as claude.real) is skipped: exec'ing it would start the
+// shim again, forever.
 func FindReal(self string) (real string, ok bool) {
-	if isRegular(self + ".real") {
-		return self + ".real", true
-	}
 	if filepath.Base(self) == "souffleur" {
 		return "", false
 	}
-	if p := filepath.Join(filepath.Dir(self), "claude.real"); isRegular(p) {
+	me, _ := os.Stat(self)
+	for _, p := range []string{self + ".real", filepath.Join(filepath.Dir(self), "claude.real")} {
+		fi, err := os.Stat(p)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if me != nil && os.SameFile(me, fi) {
+			continue
+		}
 		return p, true
 	}
 	return "", false
 }
 
-// shim is one shim process.
+// shim is one shim process, or one filter process.
 type shim struct {
 	real     string      // the real CLI
 	dir      string      // the config directory
 	fileMode os.FileMode // for newly saved originals: 0666 minus umask, as the Swift original wrote them
 	started  time.Time
 
-	logMu sync.Mutex // the pump and the exit goroutine both log
-	mu    sync.Mutex // guards rec, which the pump fills and the exit goroutine writes out
+	logMu sync.Mutex // serialises this process's appends; log/.lock serialises processes
+	mu    sync.Mutex // guards rec, which the pump fills and the filter's end writes out
 	rec   Record
 }
 
 func newShim(real string) *shim {
+	dir := config.Dir()
 	return &shim{
 		real:    real,
-		dir:     config.Dir(),
+		dir:     dir,
 		started: time.Now(),
-		rec:     Record{V: 1, Build: build.Version, Pid: os.Getpid(), Real: real},
+		rec:     Record{V: 1, Build: build.Version, Pid: os.Getpid(), Dir: dir, Real: real},
 	}
 }
 
-// Run is the shim; it does not return. real comes from FindReal(self), which is all self is for.
+// Run is the shim; it does not return. self is this binary, which the filter is started from;
+// real comes from FindReal(self).
 func Run(self, real string) {
+	// An inherited role must not reach the CLI: a souffleur binary the CLI starts would become a
+	// filter instead of doing its job.
+	os.Unsetenv(FilterEnv)
+	os.Unsetenv(filterRecordEnv)
 	s := newShim(real)
 	argv := os.Args
 	switch {
@@ -98,7 +127,7 @@ func Run(self, real string) {
 	case !schemaSupported():
 		s.passthrough(argv, whySchema, nil)
 	}
-	s.spawn(argv)
+	s.filterAndExec(self, argv)
 }
 
 // schemaSupported is false when the schema file holds a number this build does not know, or
@@ -122,49 +151,78 @@ func (s *shim) passthrough(argv []string, why string, cause error) {
 	s.execReal(argv)
 }
 
-// spawn starts the real CLI as a child, pumps stdin into it and leaves with its status.
-func (s *shim) spawn(argv []string) {
-	s.fileMode = newFileMode()
-	s.rec.Mode, s.rec.Why = modeRewrite, whyOK
+// filterAndExec starts the filter on Desktop's stdin, puts the read end of the filter's pipe on fd 0
+// and execs the real CLI. Any failure before the filter runs execs the CLI with stdin untouched.
+func (s *shim) filterAndExec(self string, argv []string) {
+	// On Linux the filter's Pdeathsig follows the thread that forked it, not the process: fork
+	// and exec from one thread, or the filter is killed when Go retires the forking thread.
+	runtime.LockOSThread()
+
+	// Set on ourselves so that the CLI, exec'd on either path below, carries them.
+	gateNote := s.setGate()
+	s.setMarker(modeRewrite, whyOK)
+	s.logLine(gateNote)
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		s.passthrough(argv, whySpawnFailed, err)
+		s.spawnFailed(argv, err)
 	}
-	// Set on ourselves so that the spawn-failed fallback execs with the same environment.
-	gateNote := s.setGate()
-	s.setMarker(modeRewrite, whyOK)
-
-	child, err := os.StartProcess(s.real, realArgs(s.real, argv), &os.ProcAttr{
-		Env:   os.Environ(),
-		Files: []*os.File{pr, inherited(os.Stdout), inherited(os.Stderr)},
-	})
+	pid, err := s.startFilter(self, pw)
+	pw.Close() // the filter holds the write end; the CLI must see EOF when the filter goes
 	if err != nil {
-		s.logLine(fmt.Sprintf("spawn failed (%s), exec instead", errnoText(err)))
+		pr.Close()
+		s.spawnFailed(argv, err)
+	}
+	wd, _ := syscall.Getwd() // getcwd(3), like the Swift original; ignores $PWD
+	s.logLine(fmt.Sprintf("start filter=%d cwd=%s", pid, wd))
+	if err := dupStdin(int(pr.Fd())); err != nil {
+		// The filter may already have read from Desktop's stdin, so nothing can be handed back;
+		// two readers on one stdin would be worse than this session failing.
+		syscall.Kill(pid, syscall.SIGKILL)
+		s.logLine(fmt.Sprintf("dup stdin failed (%s)", errnoText(err)))
 		s.passthrough(argv, whySpawnFailed, err)
 	}
 	pr.Close()
-	wd, _ := syscall.Getwd() // getcwd(3), like the Swift original; ignores $PWD
-	s.logLine(fmt.Sprintf("start child=%d cwd=%s", child.Pid, wd))
-	s.logLine(gateNote)
-	s.rec.Child = child.Pid
+	s.execReal(argv)
+}
 
-	forwardSignals(child)
+// spawnFailed execs the real CLI with Desktop's stdin, as if there were no shim.
+func (s *shim) spawnFailed(argv []string, err error) {
+	s.logLine(fmt.Sprintf("spawn failed (%s), exec instead", errnoText(err)))
+	s.passthrough(argv, whySpawnFailed, err)
+}
 
-	// When the child goes, leave with its status.
-	go func() {
-		st, err := child.Wait()
-		s.exitLike(st, err)
-	}()
-
-	s.pump(os.Stdin, pw)
-	pw.Close()
-	select {} // stdin is done; the goroutine above exits when the child does
+// startFilter starts this binary as the filter: stdin is Desktop's, stdout the pipe, stderr
+// /dev/null (a filter has nothing to say to Desktop), and the record so far rides along.
+func (s *shim) startFilter(self string, pw *os.File) (int, error) {
+	s.mu.Lock()
+	seed, err := json.Marshal(&s.rec)
+	s.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	null, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0) // nil leaves the filter's fd 2 closed
+	if null != nil {
+		defer null.Close()
+	}
+	env := append(os.Environ(), FilterEnv+"=1", filterRecordEnv+"="+string(seed))
+	p, err := os.StartProcess(self, []string{self}, &os.ProcAttr{
+		Env:   env,
+		Files: []*os.File{os.Stdin, pw, null},
+		Sys:   filterSysProcAttr(),
+	})
+	if err != nil {
+		return 0, err
+	}
+	pid := p.Pid
+	p.Release() // the CLI becomes its parent; nothing here waits for it
+	return pid, nil
 }
 
 // setGate turns on the variable without which the CLI ignores appendSubagentSystemPrompt, but
-// only when subagent-append.md has something to put there. The environment is fixed at spawn, so
-// a file added later applies from the next new CLI process on. A value Desktop chose is kept.
+// only when subagent-append.md has something to put there. The environment is fixed when the CLI
+// starts, so a file added later applies from the next new CLI process on. A value Desktop chose
+// is kept.
 func (s *shim) setGate() string {
 	if had, ok := os.LookupEnv(gateVar); ok {
 		s.rec.Gate = "already-set"
@@ -180,7 +238,7 @@ func (s *shim) setGate() string {
 }
 
 // setMarker puts SOUFFLEUR_SHIM into our own environment, replacing one inherited from a parent
-// session, so that both the child and an exec'd CLI carry it.
+// session, so that the exec'd CLI carries it. Every path execs, so this pid is the CLI's.
 func (s *shim) setMarker(mode, why string) {
 	m := marker.Marker{
 		V:      marker.Version,
@@ -189,40 +247,9 @@ func (s *shim) setMarker(mode, why string) {
 		Why:    why,
 		Pid:    os.Getpid(),
 		Schema: config.Schema,
+		Dir:    config.DirHash(),
 	}
 	os.Setenv(marker.Env, m.String())
-}
-
-// pump forwards stdin to the child one line at a time. A last line without a newline is
-// forwarded without one. If the child stops reading, writing stops but stdin is still read
-// (and rewritten, so originals are still saved) to EOF.
-func (s *shim) pump(in io.Reader, out io.Writer) {
-	r := bufio.NewReaderSize(in, 1<<16)
-	gone := false
-	send := func(b []byte) {
-		if !gone {
-			if _, err := out.Write(b); err != nil {
-				gone = true
-			}
-		}
-	}
-	for {
-		line, err := r.ReadBytes('\n')
-		if err != nil { // EOF or read error: line is the unterminated tail, if any
-			if len(line) > 0 {
-				if b := s.rewrite(line); b != nil {
-					line = b
-				}
-				send(line)
-			}
-			return
-		}
-		if b := s.rewrite(line[:len(line)-1]); b != nil {
-			send(append(b, '\n'))
-		} else {
-			send(line)
-		}
-	}
 }
 
 func wantsStreamJSON(argv []string) bool {
@@ -244,15 +271,6 @@ func realArgs(real string, argv []string) []string {
 		args = append(args, argv[1:]...)
 	}
 	return args
-}
-
-// inherited passes one of our own stdio files to the child, or leaves the child's fd closed
-// when ours is closed (posix_spawn in the Swift original just inherited whatever was there).
-func inherited(f *os.File) *os.File {
-	if _, err := f.Stat(); err != nil {
-		return nil
-	}
-	return f
 }
 
 func errnoText(err error) string {

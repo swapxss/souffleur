@@ -2,8 +2,14 @@ package shim
 
 // The behaviour tests run the real binary. TestMain builds souffleur from ./cmd/souffleur once;
 // each rig copies it into a temp directory next to a fake real CLI, a shell script that records
-// its arguments, the two variables the shim sets, its pid and its parent's pid, and its stdin.
-// HOME and SOUFFLEUR_DIR point into the rig, so nothing outside it is read or written.
+// its arguments, the two variables the shim sets, the filter's variables (which must never reach
+// it), its pid and its parent's pid, and its stdin. HOME and SOUFFLEUR_DIR point into the rig, so
+// nothing outside it is read or written.
+//
+// The shim execs the fake CLI, so the process a test starts is the CLI from then on. In rewrite
+// mode the filter is a second process, the CLI's child; it writes its record before it lets go
+// of the CLI's stdin, so a test whose fake CLI reads to EOF finds the record once the CLI exits.
+// Tests whose CLI leaves first wait for the filter (waitGone, waitRecords).
 
 import (
 	"bufio"
@@ -15,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,6 +41,9 @@ var shimBin string // souffleur, built by TestMain
 func TestMain(m *testing.M) { os.Exit(runTests(m)) }
 
 func runTests(m *testing.M) int {
+	if dir := os.Getenv(appendHelperEnv); dir != "" {
+		return appendHelper(dir)
+	}
 	// A test binary cross-compiled with go test -c has no go command where it runs; it is given
 	// a souffleur built for the same platform, with build.Version set to testBuild.
 	if p := os.Getenv("SOUFFLEUR_SHIM_TEST_BIN"); p != "" {
@@ -104,16 +114,22 @@ func goTool() string {
 
 // fakeCLI stands in for the real CLI. FAKE_MODE: read (default) copies stdin to a file and exits
 // with FAKE_EXIT; early exits 9 without reading; quick exits without reading or forking; wait
-// reads in the background and turns SIGTERM into exit 143; selfkill dies of SIGUSR1.
+// reads in the background and turns SIGTERM into exit 143; selfkill dies of SIGUSR1; hold
+// becomes a sleep that neither reads stdin nor forks; builtin copies stdin line by line without
+// forking, for runs where fork fails. Only builtins run before the mode, so the records are
+// written even there; pids comes last.
 const fakeCLI = `#!/bin/sh
 printf '%s\n' "$@" > "$OUT/args"
 printf '%s\n' "${CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT-__unset__}" > "$OUT/gate"
 printf '%s\n' "${SOUFFLEUR_SHIM-__unset__}" > "$OUT/marker"
+printf '%s|%s\n' "${SOUFFLEUR_FILTER-__unset__}" "${SOUFFLEUR_FILTER_RECORD-__unset__}" > "$OUT/filterenv"
 printf '%s %s\n' "$$" "$PPID" > "$OUT/pids"
 case "${FAKE_MODE:-read}" in
   early)    exit 9 ;;
   quick)    exit "${FAKE_EXIT:-0}" ;;
   selfkill) kill -USR1 $$ ;;
+  hold)     exec sleep 60 ;;
+  builtin)  while IFS= read -r l; do printf '%s\n' "$l"; done > "$OUT/stdin" ;;
   wait)     trap 'echo TERM > "$OUT/sig"; exit 143' TERM
             exec 3<&0                  # a background job's stdin is /dev/null unless given one
             cat <&3 > "$OUT/stdin" & wait $! ;;
@@ -193,7 +209,8 @@ func (r *rig) env(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		switch k, _, _ := strings.Cut(kv, "="); k {
-		case gateVar, marker.Env, config.EnvDir, "HOME", "OUT", "FAKE_MODE", "FAKE_EXIT", "GORACE":
+		case gateVar, marker.Env, config.EnvDir, FilterEnv, filterRecordEnv, appendHelperEnv,
+			"HOME", "OUT", "FAKE_MODE", "FAKE_EXIT", "GORACE":
 			continue
 		}
 		env = append(env, kv)
@@ -231,6 +248,17 @@ func (r *rig) run(args []string, data []byte, chunked bool, extra ...string) res
 
 func (r *rig) runCmd(cmd *exec.Cmd, data []byte, chunked bool) result {
 	r.t.Helper()
+	return r.runChunked(cmd, data, chunked, 60*time.Second)
+}
+
+// runWithin is runCmd with one write and a limit of its own, for runs that must not hang.
+func (r *rig) runWithin(cmd *exec.Cmd, data []byte, limit time.Duration) result {
+	r.t.Helper()
+	return r.runChunked(cmd, data, false, limit)
+}
+
+func (r *rig) runChunked(cmd *exec.Cmd, data []byte, chunked bool, limit time.Duration) result {
+	r.t.Helper()
 	stdin, err := cmd.StdinPipe()
 	must(r.t, err)
 	start := time.Now()
@@ -250,7 +278,7 @@ func (r *rig) runCmd(cmd *exec.Cmd, data []byte, chunked bool) result {
 		}
 		stdin.Close()
 	}()
-	return r.wait(cmd, start, 60*time.Second)
+	return r.wait(cmd, start, limit)
 }
 
 // wait waits for cmd at most limit, killing it and failing the test after that.
@@ -311,6 +339,63 @@ func (r *rig) pids() (pid, ppid int) {
 	pid, _ = strconv.Atoi(f[0])
 	ppid, _ = strconv.Atoi(f[1])
 	return pid, ppid
+}
+
+// filterPid is the filter's pid from the shim's "start filter=" line, waiting for it a while.
+func (r *rig) filterPid() int {
+	r.t.Helper()
+	re := regexp.MustCompile(`start filter=(\d+) `)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if m := re.FindStringSubmatch(r.log()); m != nil {
+			pid, _ := strconv.Atoi(m[1])
+			return pid
+		}
+	}
+	r.t.Fatalf("no start filter= line in shim.log:\n%s", r.log())
+	return 0
+}
+
+// waitPids waits until the fake CLI has recorded its pids.
+func (r *rig) waitPids() (pid, ppid int) {
+	r.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if len(strings.Fields(r.read("pids"))) == 2 {
+			return r.pids()
+		}
+	}
+	r.t.Fatal("the fake CLI did not start")
+	return 0, 0
+}
+
+// waitRecords waits until log/shim.jsonl holds n records, for a filter that ends after its CLI.
+func (r *rig) waitRecords(n int, limit time.Duration) []Record {
+	r.t.Helper()
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if recs := r.records(); len(recs) >= n {
+			return recs
+		}
+	}
+	return r.records()
+}
+
+// alive is true while pid is a process that has not exited; a zombie counts as gone.
+func alive(pid int) bool {
+	if pid <= 0 || syscall.Kill(pid, 0) == syscall.ESRCH {
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	stat := strings.TrimSpace(string(out))
+	return err == nil && stat != "" && !strings.HasPrefix(stat, "Z")
+}
+
+// waitGone waits at most limit for pid to be gone and says whether it went.
+func waitGone(pid int, limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if !alive(pid) {
+			return true
+		}
+	}
+	return !alive(pid)
 }
 
 func (r *rig) log() string {

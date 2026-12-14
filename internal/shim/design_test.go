@@ -1,8 +1,8 @@
 package shim
 
-// Tests for what docs/design.md, "The shim", changed: the personality rule, the marker on every
-// path, the schema check, the opt-in gate, logs under log/ with a JSON summary and rotation, and
-// the cap on originals/.
+// Tests for what docs/design.md, "The shim", changed: the role rule, the marker on every path,
+// the schema check, the opt-in gate, logs under log/ with a JSON summary and rotation, and the cap
+// on originals/. topology_test.go covers the exec'd CLI and its filter.
 
 import (
 	"bytes"
@@ -51,7 +51,7 @@ func TestFindReal(t *testing.T) {
 	touch := func(name string) string {
 		p := filepath.Join(dir, name)
 		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		must(t, os.WriteFile(p, nil, 0o755))
+		must(t, os.WriteFile(p, []byte(name), 0o755))
 		return p
 	}
 	must(t, os.MkdirAll(filepath.Join(dir, "dirreal", "claude.real"), 0o755))
@@ -59,6 +59,14 @@ func TestFindReal(t *testing.T) {
 	touch("own/2.1.999-0123456789ab.real")
 	touch("own/souffleur.real")
 	touch("fallback/claude.real")
+	// A shim that is its own claude.real: linked back, or running under that name.
+	touch("loop/claude")
+	must(t, os.Symlink("claude", filepath.Join(dir, "loop", "claude.real")))
+	must(t, os.Link(touch("hard/claude"), filepath.Join(dir, "hard", "claude.real")))
+	touch("self/claude.real")
+	touch("mixed/2.1.999-0123456789ab")
+	must(t, os.Symlink("2.1.999-0123456789ab", filepath.Join(dir, "mixed", "2.1.999-0123456789ab.real")))
+	touch("mixed/claude.real")
 
 	cases := []struct {
 		self, real string
@@ -66,12 +74,16 @@ func TestFindReal(t *testing.T) {
 	}{
 		{"own/claude", "own/claude.real", true},
 		{"own/2.1.999-0123456789ab", "own/2.1.999-0123456789ab.real", true},
-		{"own/souffleur", "own/souffleur.real", true},            // rule 1 does not look at the name
 		{"fallback/claude.staged", "fallback/claude.real", true}, // the installer's preflight
 		{"fallback/anything", "fallback/claude.real", true},
-		{"fallback/souffleur", "", false}, // the manager stays the manager next to a CLI
+		{"own/souffleur", "", false},      // named souffleur: the manager, whatever sits beside it
+		{"fallback/souffleur", "", false}, // the same with only claude.real there
 		{"dirreal/claude", "", false},     // claude.real must be a file
 		{"empty/claude", "", false},
+		{"loop/claude", "", false},                                // claude.real is a symlink back to the shim
+		{"hard/claude", "", false},                                // claude.real is a hard link to the shim
+		{"self/claude.real", "", false},                           // the shim running as claude.real is not its own CLI
+		{"mixed/2.1.999-0123456789ab", "mixed/claude.real", true}, // <self>.real is self: the next name counts
 	}
 	for _, c := range cases {
 		real, ok := FindReal(filepath.Join(dir, c.self))
@@ -85,34 +97,94 @@ func TestFindReal(t *testing.T) {
 	}
 }
 
-// The binary decides its personality from where it sits, never from its arguments.
+// missingCLI is what a shim without its real CLI says (docs/design.md, "Parts").
+func missingCLI(bin string) string {
+	return "souffleur: the real Claude Code CLI is missing beside " + bin +
+		"; reinstall this Desktop version or run souffleur uninstall\n"
+}
+
+// The binary decides its role from its name and where it sits, never from its arguments.
 func TestPersonality(t *testing.T) {
 	version := "souffleur " + testBuild + "\n"
 	stdio := func(r *rig) string { b, _ := os.ReadFile(filepath.Join(r.root, "stdio")); return string(b) }
+	// The shim's own path as main resolves it (the temp directory sits behind a symlink on macOS).
+	resolved := func(r *rig) string {
+		p, err := filepath.EvalSymlinks(r.bin)
+		must(t, err)
+		return p
+	}
 
 	r := newRigAt(t, "souffleur", "claude.real")
 	r.run([]string{"version"}, nil, false)
 	check(t, "personality: souffleur next to claude.real is the manager", stdio(r) == version, stdio(r))
 	check(t, "personality: the manager does not start the CLI", !exists(filepath.Join(r.out, "args")))
 
-	r = newRigAt(t, "claude", "")
-	r.run([]string{"--version"}, nil, false)
-	check(t, "personality: claude without claude.real is the manager", stdio(r) == version, stdio(r))
+	r = newRigAt(t, "souffleur", "souffleur.real")
+	r.run([]string{"version"}, nil, false)
+	check(t, "personality: souffleur next to souffleur.real is the manager", stdio(r) == version, stdio(r))
+
+	// A shim that lost its CLI says so for every argument list, Desktop's included, and never
+	// runs a manager command: `claude doctor` is the CLI's doctor, not souffleur's.
+	for _, args := range [][]string{{"--version"}, {"doctor"}, {"status"}, stream} {
+		r = newRigAt(t, "claude", "")
+		r.mkconf()
+		res := r.run(args, lines(initLine), false)
+		check(t, fmt.Sprintf("personality: claude without claude.real exits 127 (%v)", args[0]), res.code == 127, res.code)
+		check(t, fmt.Sprintf("personality: claude without claude.real says so (%v)", args[0]),
+			stdio(r) == missingCLI(resolved(r)), stdio(r))
+		check(t, fmt.Sprintf("personality: and writes nothing (%v)", args[0]), !exists(r.confPath("log")))
+	}
 
 	r = newRigAt(t, "claude", "")
 	must(t, os.Mkdir(r.bin+".real", 0o755))
-	r.run([]string{"--version"}, nil, false)
-	check(t, "personality: a directory named claude.real does not count", stdio(r) == version, stdio(r))
+	res := r.run([]string{"--version"}, nil, false)
+	check(t, "personality: a directory named claude.real does not count",
+		res.code == 127 && stdio(r) == missingCLI(resolved(r)), res.code, stdio(r))
 
 	r = newRigAt(t, "claude.staged", "claude.real")
-	res := r.run([]string{"--version"}, nil, false, "FAKE_EXIT=6")
+	res = r.run([]string{"--version"}, nil, false, "FAKE_EXIT=6")
 	check(t, "personality: another name next to claude.real is the shim",
 		res.code == 6 && slices.Equal(r.args(), []string{"--version"}), res.code, r.args())
+
+	r = newRig(t, "claude").mkconf()
+	res = r.run(stream, lines(userLine), false, FilterEnv+"=0")
+	check(t, "personality: SOUFFLEUR_FILTER other than 1 leaves the shim a shim",
+		res.code == 0 && bytes.Equal(r.got(), lines(userLine)) && strings.Contains(r.log(), "start filter="), r.log())
 }
 
-// checkMarker checks what the fake CLI found in SOUFFLEUR_SHIM. exec says whether the shim
-// exec'd it (same pid) or spawned it (the shim is its parent).
-func checkMarker(t *testing.T, r *rig, mode, why string, exec bool) {
+// A shim whose claude.real leads back to itself would exec itself forever (or, on the stream
+// path, start itself until the account's process limit is gone). Every such layout ends in the
+// missing-CLI message within a moment. Only --version is run: on the stream path a regression
+// would be a fork bomb.
+func TestNoSelfExec(t *testing.T) {
+	stdio := func(r *rig) string { b, _ := os.ReadFile(filepath.Join(r.root, "stdio")); return string(b) }
+	layouts := map[string]func(r *rig){
+		"symlink":   func(r *rig) { must(t, os.Symlink("claude", r.bin+".real")) },
+		"hard link": func(r *rig) { must(t, os.Link(r.bin, r.bin+".real")) },
+		"copy": func(r *rig) { // the shim exec's the copy, which must not exec itself in turn
+			b, err := os.ReadFile(r.bin)
+			must(t, err)
+			must(t, os.WriteFile(r.bin+".real", b, 0o755))
+		},
+	}
+	for name, setup := range layouts {
+		r := newRigAt(t, "claude", "")
+		setup(r)
+		cmd := r.command(r.bin, []string{"--version"})
+		start := time.Now()
+		must(t, cmd.Start())
+		res := r.wait(cmd, start, 5*time.Second)
+		check(t, name+": exits 127", res.code == 127, res.code)
+		check(t, name+": names the missing CLI", strings.Contains(stdio(r), "the real Claude Code CLI is missing beside "), stdio(r))
+	}
+}
+
+// dirHash is the marker's dir for a config directory: the shim hashes the path as configured.
+func dirHash(dir string) string { return sha12Of(dir) }
+
+// checkMarker checks what the fake CLI found in SOUFFLEUR_SHIM. The shim execs the CLI on every
+// path, so the marker's pid is the CLI's own.
+func checkMarker(t *testing.T, r *rig, mode, why string) {
 	t.Helper()
 	raw := r.marker()
 	m, ok := marker.Parse(raw)
@@ -122,14 +194,12 @@ func checkMarker(t *testing.T, r *rig, mode, why string, exec bool) {
 	check(t, "marker: mode", m.Mode == mode, raw)
 	check(t, "marker: why", m.Why == why, raw)
 	check(t, "marker: schema", m.Schema == config.Schema, raw)
+	check(t, "marker: dir is the hash of the config directory", m.Dir == dirHash(r.conf), raw, " ", dirHash(r.conf))
 	check(t, "marker: within MaxLen", len(raw) <= marker.MaxLen, len(raw))
-	pid, ppid := r.pids()
-	if exec {
-		check(t, "marker: pid is the CLI's own after exec", m.Pid == pid, m.Pid, " ", pid)
-	} else {
-		check(t, "marker: pid is the CLI's parent after spawn", m.Pid == ppid && m.Pid != pid, m.Pid, " ", pid, " ", ppid)
-	}
-	check(t, "marker: valid for this CLI", m.ValidFor(pid, ppid))
+	pid, _ := r.pids()
+	check(t, "marker: pid is the CLI's own", m.Pid == pid, m.Pid, " ", pid)
+	_, state := marker.State(raw, pid, config.Schema)
+	check(t, "marker: ours for this CLI", state == marker.StateOurs, state)
 }
 
 func TestMarkerOnEveryPath(t *testing.T) {
@@ -138,30 +208,30 @@ func TestMarkerOnEveryPath(t *testing.T) {
 	t.Run("rewrite", func(t *testing.T) {
 		r := newRig(t, "claude").mkconf()
 		r.run(stream, data, false, staleMarker)
-		checkMarker(t, r, modeRewrite, whyOK, false)
+		checkMarker(t, r, modeRewrite, whyOK)
 	})
 	t.Run("not-stream", func(t *testing.T) {
 		r := newRig(t, "claude").mkconf()
 		r.run([]string{"--version"}, nil, false, staleMarker)
-		checkMarker(t, r, modePassthrough, whyNotStream, true)
+		checkMarker(t, r, modePassthrough, whyNotStream)
 	})
 	t.Run("no-config", func(t *testing.T) {
 		r := newRig(t, "claude")
 		r.run(stream, data, false, staleMarker)
-		checkMarker(t, r, modePassthrough, whyNoConfig, true)
+		checkMarker(t, r, modePassthrough, whyNoConfig)
 		check(t, "no-config: stdin byte for byte", bytes.Equal(r.got(), data))
 	})
 	t.Run("off", func(t *testing.T) {
 		r := newRig(t, "claude").mkconf()
 		r.write("off", "")
 		r.run(stream, data, false, staleMarker)
-		checkMarker(t, r, modePassthrough, whyOff, true)
+		checkMarker(t, r, modePassthrough, whyOff)
 	})
 	t.Run("schema", func(t *testing.T) {
 		r := newRig(t, "claude").mkconf()
 		r.write("schema", "2\n")
 		r.run(stream, data, false, staleMarker)
-		checkMarker(t, r, modePassthrough, whySchema, true)
+		checkMarker(t, r, modePassthrough, whySchema)
 	})
 	t.Run("spawn-failed", func(t *testing.T) {
 		// A process limit of 1 makes fork fail with EAGAIN while exec still works. Linux counts
@@ -172,15 +242,17 @@ func TestMarkerOnEveryPath(t *testing.T) {
 		r := newRig(t, "claude").mkconf()
 		r.write("subagent-append.md", "note\n")
 		cmd := r.command("/bin/sh", append([]string{"-c", `ulimit -u 1 && exec "$0" "$@"`, r.bin}, stream...),
-			"FAKE_MODE=quick", staleMarker)
-		r.runCmd(cmd, lines(userLine), false)
-		checkMarker(t, r, modePassthrough, whySpawnFailed, true)
+			"FAKE_MODE=builtin", staleMarker)
+		data := lines(initLine, userLine)
+		r.runCmd(cmd, data, false)
+		checkMarker(t, r, modePassthrough, whySpawnFailed)
 		check(t, "spawn-failed: logged", strings.Contains(r.log(), "spawn failed (") &&
 			strings.Contains(r.log(), "exec instead"), r.log())
+		check(t, "spawn-failed: the CLI reads Desktop's stdin untouched", bytes.Equal(r.got(), data))
 		check(t, "spawn-failed: the fallback carries the gate", r.gate() == "1", r.gate())
 		rec := r.oneRecord()
 		check(t, "spawn-failed: recorded with its error",
-			rec.Mode == modePassthrough && rec.Why == whySpawnFailed && rec.Error != "", rec)
+			rec.Mode == modePassthrough && rec.Why == whySpawnFailed && rec.Error != "" && rec.Filter == 0, rec)
 	})
 }
 
@@ -197,6 +269,7 @@ func TestSchema(t *testing.T) {
 		{"1\n", false},
 		{" 1 ", false},
 		{"0", false},
+		{"\ufeff1\n", false}, // saved with a BOM: still one, as append.md's BOM is read past
 	}
 	for _, c := range cases {
 		r := newRig(t, "claude").mkconf()
@@ -263,12 +336,13 @@ func fixtureConfig(t *testing.T, r *rig) {
 
 var logPrefix = regexp.MustCompile(`^\S+ \[\d+\] `)
 
-// logMessages is shim.log without timestamps, pids and the start line, whose pid and cwd vary.
+// logMessages is shim.log without timestamps, pids and the start line, whose pid and cwd vary
+// and which the shim writes while the filter may already be logging.
 func logMessages(log string) string {
 	var b strings.Builder
 	for line := range strings.Lines(log) {
 		msg := logPrefix.ReplaceAllString(line, "")
-		if !strings.HasPrefix(msg, "start child=") {
+		if !strings.HasPrefix(msg, "start filter=") {
 			b.WriteString(msg)
 		}
 	}
@@ -339,11 +413,14 @@ func TestRecordRewrite(t *testing.T) {
 	initText, _ := reqOf(t, frames[0])["appendSystemPrompt"].(string)
 	claimText, _ := reqOf(t, frames[1])["append_system_prompt"].(string)
 
-	check(t, "record: who", rec.V == 1 && rec.Build == testBuild && rec.Pid == ppid && rec.Child == pid, rec)
+	check(t, "record: who", rec.V == 1 && rec.Build == testBuild && rec.Pid == pid, rec)
+	check(t, "record: written by the filter, the CLI's child", rec.Filter == r.filterPid() && rec.Filter != pid && ppid != rec.Filter, rec)
+	check(t, "record: config directory", rec.Dir == r.conf, rec.Dir)
 	check(t, "record: real path", rec.Real == r.realPath(), rec.Real)
 	check(t, "record: mode", rec.Mode == modeRewrite && rec.Why == whyOK && rec.Error == "", rec)
 	check(t, "record: gate", rec.Gate == "added", rec.Gate)
-	check(t, "record: exit", rec.Exit != nil && *rec.Exit == 0 && rec.Signal == 0, rec)
+	check(t, "record: ended with stdin", rec.End == endStdin, rec.End)
+	check(t, "record: nothing passed through", len(rec.Passed) == 0, rec.Passed)
 	check(t, "record: when", rec.At != "" && rec.Ms >= 0, rec.At)
 	check(t, "record: present", slices.Equal(rec.Present, []string{
 		"initialize.appendSystemPrompt", "initialize.sdkMcpServers", "initialize.sdkMcpServerConfigs",
@@ -397,8 +474,8 @@ func TestRecordPassthrough(t *testing.T) {
 		rec := r.oneRecord()
 		pid, _ := r.pids()
 		check(t, c.why+": recorded before exec", rec.Mode == modePassthrough && rec.Why == c.why &&
-			rec.Pid == pid && rec.Real == r.realPath() && rec.Build == testBuild, rec)
-		check(t, c.why+": no child, no exit, no fields", rec.Child == 0 && rec.Exit == nil &&
+			rec.Pid == pid && rec.Real == r.realPath() && rec.Build == testBuild && rec.Dir == r.conf, rec)
+		check(t, c.why+": no filter, no fields", rec.Filter == 0 && rec.End == "" &&
 			rec.Gate == "" && len(rec.Present) == 0, rec)
 		check(t, c.why+": no text log", !exists(r.confPath("log", "shim.log")))
 	}
@@ -408,13 +485,17 @@ func TestRecordPassthrough(t *testing.T) {
 	check(t, "no-config: nothing written anywhere", !exists(r.conf))
 }
 
+// The CLI's death is its own, seen by whoever started it; the filter still leaves its record.
 func TestRecordSignal(t *testing.T) {
 	r := newRig(t, "claude").mkconf()
 	res := r.run(stream, lines(userLine), false, "FAKE_MODE=selfkill")
-	check(t, "signal: the shim dies of the child's signal", res.signal == syscall.SIGUSR1, res)
-	rec := r.oneRecord()
-	check(t, "signal: recorded", rec.Signal == int(syscall.SIGUSR1) && rec.Exit == nil, rec)
-	check(t, "signal: logged", strings.Contains(r.log(), fmt.Sprintf("killed by signal %d", int(syscall.SIGUSR1))), r.log())
+	check(t, "signal: the process Desktop started dies of the CLI's signal", res.signal == syscall.SIGUSR1, res)
+	recs := r.waitRecords(1, 5*time.Second)
+	if !check2(t, "signal: the filter wrote one record", len(recs) == 1, len(recs)) {
+		return
+	}
+	check(t, "signal: the record says how the filter ended",
+		slices.Contains([]string{endStdin, endPipe, endParent}, recs[0].End) && recs[0].Mode == modeRewrite, recs[0])
 }
 
 func TestLogRotation(t *testing.T) {
@@ -428,7 +509,7 @@ func TestLogRotation(t *testing.T) {
 
 	rotated, _ := os.ReadFile(r.confPath("log", "shim.log.1"))
 	check(t, "rotation: shim.log moved to .1 whole", string(rotated) == oldLog, len(rotated))
-	check(t, "rotation: shim.log starts over", strings.Contains(r.log(), "start child=") &&
+	check(t, "rotation: shim.log starts over", strings.Contains(r.log(), "start filter=") &&
 		!strings.Contains(r.log(), "old text line"), len(r.log()))
 	rotated, _ = os.ReadFile(r.confPath("log", "shim.jsonl.1"))
 	check(t, "rotation: shim.jsonl moved to .1, replacing the older one", string(rotated) == oldRec, len(rotated))

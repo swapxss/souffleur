@@ -1,8 +1,9 @@
-// souffleur: one binary, two personalities (docs/design.md, "Parts").
+// souffleur: one binary, three roles (docs/design.md, "Parts"), decided by its name and by one
+// environment variable, never by its arguments.
 //
-// Next to a real CLI (installed as .../claude with claude.real beside it) it is the shim and
-// never looks at its arguments. Anywhere else it is the manager: hook, install, uninstall,
-// status, doctor, version.
+// With SOUFFLEUR_FILTER=1 it is the filter the shim starts to rewrite stdin. Named souffleur it
+// is the manager: hook, install, uninstall, status, doctor, version. Under any other name it
+// stands where Desktop's CLI was: the shim, when the real CLI is beside it.
 package main
 
 import (
@@ -27,9 +28,20 @@ const usage = `usage: souffleur <command>
 `
 
 func main() {
+	if os.Getenv(shim.FilterEnv) == "1" {
+		shim.Filter() // does not return
+	}
 	self := selfPath()
-	if real, ok := shim.FindReal(self); ok {
-		shim.Run(self, real) // does not return
+	if filepath.Base(self) != "souffleur" {
+		if real, ok := shim.FindReal(self); ok {
+			shim.Run(self, real) // does not return
+		}
+		// A shim whose real CLI is gone. Desktop's arguments are not manager commands, and
+		// `claude doctor` must never run souffleur's doctor, so say what is missing and fail the
+		// way a missing executable does.
+		fmt.Fprintf(os.Stderr, "souffleur: the real Claude Code CLI is missing beside %s; "+
+			"reinstall this Desktop version or run souffleur uninstall\n", self)
+		os.Exit(127)
 	}
 
 	cmd := ""

@@ -62,6 +62,16 @@ func (s *shim) rewrite(line []byte) []byte {
 	if !hasKey && !hasSub && !hasFields {
 		return nil
 	}
+	// The filter may outlive the moment it was started by minutes (Desktop keeps a prewarmed CLI),
+	// so off and schema are read again for every control request, as the mod reads them for
+	// every compose. Either one means this line goes out as Desktop sent it.
+	if why := s.passWhy(); why != "" {
+		s.logLine(fmt.Sprintf("%s passthrough (%s)", sub, why))
+		s.mu.Lock()
+		s.rec.Passed = appendNew(s.rec.Passed, sub+":"+why)
+		s.mu.Unlock()
+		return nil
+	}
 
 	var notes []string
 	d := delta{originals: map[string]string{}, dropped: map[string][]string{}}
@@ -172,6 +182,18 @@ func (s *shim) rewrite(line []byte) []byte {
 	}
 	s.note(d, true)
 	return out
+}
+
+// passWhy is "off" when the off switch exists, "schema" when the schema file holds what this
+// build does not read, and "" when the line may be rewritten.
+func (s *shim) passWhy() string {
+	switch {
+	case exists(s.path("off")):
+		return whyOff
+	case !schemaSupported():
+		return whySchema
+	}
+	return ""
 }
 
 // subagentAppend reads subagent-append.md for every message, so an edit applies to the next new
