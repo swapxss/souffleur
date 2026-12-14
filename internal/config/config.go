@@ -49,13 +49,18 @@ func Exists(elem ...string) bool {
 // Off reports whether the "off" switch is set.
 func Off() bool { return Exists("off") }
 
-// ReadSchema returns the schema number in the "schema" file: 1 when the file is missing,
-// ok=false when it exists but does not hold one integer.
+// ReadSchema returns the schema number in the "schema" file: 1 when the file is missing
+// or holds only whitespace (an empty file is easy to create without meaning anything),
+// ok=false when it holds anything other than one integer or cannot be read.
 func ReadSchema() (n int, ok bool) {
 	b, err := os.ReadFile(Path("schema"))
 	if err != nil {
 		return 1, os.IsNotExist(err)
 	}
-	n, err = strconv.Atoi(strings.TrimSpace(string(b)))
+	text := strings.TrimSpace(string(b))
+	if text == "" {
+		return 1, true
+	}
+	n, err = strconv.Atoi(text)
 	return n, err == nil
 }

@@ -544,3 +544,76 @@ func TestInstallChecksTheBinaryFirst(t *testing.T) {
 		t.Error("something was copied before the check failed")
 	}
 }
+
+// Desktop putting its bundle back (the original claude, no claude.real) under our record
+// must read as not installed, so the hook heals it instead of calling every later session
+// a prewarmed spare. Install then starts over and replaces the stale record.
+func TestDesktopRestoredBundleUnderStaleRecordReinstalls(t *testing.T) {
+	home, _ := sandbox(t)
+	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+	self := fakeSelf(t, home)
+	pristine := snapshot(t, tg.Root)
+	if _, err := Install(tg, self, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreDesktop(tg); err != nil { // what a bundle restore leaves: original files, record still there
+		t.Fatal(err)
+	}
+	if !exists(tg.recordPath()) {
+		t.Fatal("the test needs the record to survive the restore")
+	}
+	if _, ok, adopted := tg.Installed(); ok || adopted {
+		t.Fatalf("Installed() = ok %v, adopted %v; want neither for a stale record", ok, adopted)
+	}
+	action, err := Install(tg, self, nil)
+	if err != nil || action != actionInstalled {
+		t.Fatalf("Install = %q, %v; want a fresh install", action, err)
+	}
+	if err := Uninstall(tg, nil); err != nil {
+		t.Fatal(err)
+	}
+	sameTree(t, "after reinstall and uninstall", pristine, snapshot(t, tg.Root))
+}
+
+// Uninstall over a stale record has nothing to restore but must not leave the record.
+func TestDesktopUninstallDropsStaleRecord(t *testing.T) {
+	home, _ := sandbox(t)
+	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+	pristine := snapshot(t, tg.Root)
+	if _, err := Install(tg, fakeSelf(t, home), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreDesktop(tg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Uninstall(tg, nil); err != nil {
+		t.Fatal(err)
+	}
+	sameTree(t, "after uninstall over a stale record", pristine, snapshot(t, tg.Root))
+}
+
+// A backup outlives its version directory only until the next prune: the clone would
+// otherwise keep a whole CLI's blocks after Desktop deletes the original.
+func TestPruneBackupsRemovesOnlyOrphans(t *testing.T) {
+	home, _ := sandbox(t)
+	gone := fakeDesktop(t, home, "9.9.8", "aaaaaaaaaaaa")
+	kept := fakeDesktop(t, home, "9.9.9", "bbbbbbbbbbbb")
+	self := fakeSelf(t, home)
+	for _, tg := range []Target{gone, kept} {
+		if _, err := Install(tg, self, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Dir(gone.Root)); err != nil { // Desktop deleting an old version
+		t.Fatal(err)
+	}
+	if got := PruneBackups(); len(got) != 1 || got[0] != gone.Key {
+		t.Fatalf("PruneBackups() = %v, want [%s]", got, gone.Key)
+	}
+	if !hasBackup(kept.Key) || hasBackup(gone.Key) {
+		t.Fatalf("backups after prune: kept %v, gone %v", hasBackup(kept.Key), hasBackup(gone.Key))
+	}
+	if got := PruneBackups(); len(got) != 0 {
+		t.Fatalf("second PruneBackups() = %v, want nothing", got)
+	}
+}

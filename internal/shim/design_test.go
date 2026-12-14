@@ -192,7 +192,8 @@ func TestSchema(t *testing.T) {
 		{"2", true},
 		{"999\n", true},
 		{"one", true},
-		{"", true}, // a file that is there but holds no number is not "missing"
+		{"", false},      // an empty file is easy to make by accident: read as 1, like a missing one
+		{" \n\t", false}, // whitespace only: the same
 		{"1\n", false},
 		{" 1 ", false},
 		{"0", false},

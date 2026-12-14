@@ -138,8 +138,9 @@ func uninstallSSH(r *run) (action, layout string, err error) {
 	rec, ok, adopted := t.installed()
 	if !ok && !adopted {
 		left, err := removeStagedFiles(t)
-		r.printf("  %-12s %snothing installed\n", "check", left)
-		return actionNone, "", err
+		stale, sErr := dropStaleRecord(t)
+		r.printf("  %-12s %s%snothing installed\n", "check", left, stale)
+		return actionNone, "", errors.Join(err, sErr)
 	}
 	name, realName := filepath.Base(t.Exe), filepath.Base(t.realPath())
 	err = r.seq(

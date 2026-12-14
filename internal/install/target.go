@@ -168,10 +168,36 @@ func (t Target) recordPath() string {
 }
 
 func (t Target) installed() (Record, bool, bool) {
-	if rec, err := readRecord(t.recordPath()); err == nil {
+	rec, err := readRecord(t.recordPath())
+	hasReal := isRegular(t.realPath())
+	switch {
+	case err == nil && (hasReal || !looksOriginal(t.Exe)):
 		return rec, true, false
+	case err == nil:
+		// A record beside an original-sized CLI and no real one: the directory was put back
+		// under the record (Desktop restoring its bundle). Nothing of ours is in effect, so
+		// report it as not installed; a fresh install overwrites the stale record.
+		return Record{}, false, false
 	}
-	return Record{}, false, isRegular(t.realPath())
+	return Record{}, false, hasReal
+}
+
+// looksOriginal reports whether path is a regular file large enough to be a real CLI
+// rather than the shim.
+func looksOriginal(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > minOriginalSize
+}
+
+// dropStaleRecord removes a record that installed() reported as stale.
+func dropStaleRecord(t Target) (string, error) {
+	if _, err := os.Lstat(t.recordPath()); err != nil {
+		return "", nil
+	}
+	if err := os.Remove(t.recordPath()); err != nil {
+		return "", err
+	}
+	return "removed the stale " + t.recordPath() + "; ", nil
 }
 
 func readRecord(path string) (Record, error) {

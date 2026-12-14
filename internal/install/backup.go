@@ -348,3 +348,31 @@ func removeExtras(live string, want []entry) (int, error) {
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
+
+func pruneBackups() []string {
+	dir := config.Path("state", "originals")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var removed []string
+	for _, e := range entries {
+		key := e.Name()
+		if !e.IsDir() || strings.HasSuffix(key, ".partial") {
+			continue
+		}
+		m, err := loadManifest(key)
+		if err != nil || m.App == "" {
+			continue // unreadable or not a bundle backup: doctor reports it, nothing is guessed here
+		}
+		// Only a version directory that is positively gone counts; any other error (a
+		// permission problem, a volume not mounted) leaves the backup alone.
+		if _, err := os.Stat(filepath.Dir(m.App)); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if os.RemoveAll(filepath.Join(dir, key)) == nil {
+			removed = append(removed, key)
+		}
+	}
+	return removed
+}

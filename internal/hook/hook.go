@@ -58,6 +58,7 @@ var (
 	installTo     = install.Install
 	uninstallFrom = install.Uninstall
 	discover      = install.Discover
+	pruneBackups  = install.PruneBackups
 )
 
 // Run reads the hook input from stdin and does its work. It writes nothing to stdout or
@@ -175,6 +176,7 @@ func decide(r *Report) {
 		return
 	}
 	decideDesktop(r, t, m)
+	pruneBackups()
 }
 
 // decideDesktop is step 8 for a Desktop CLI, plus the uninstall flow.

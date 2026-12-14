@@ -85,6 +85,12 @@ func Install(t Target, self string, out Writer) (action string, err error) {
 // Uninstall restores t. A failure returns a *StepError or ErrBusy.
 func Uninstall(t Target, out Writer) error { return uninstall(t, out) }
 
+// PruneBackups deletes the backups of version directories Desktop has removed, and
+// returns their keys. A backup holds a clone of a CLI of about 300 MB; once Desktop
+// deletes the original, the clone alone owns those blocks, so without this every Desktop
+// update would leave one behind for good.
+func PruneBackups() []string { return pruneBackups() }
+
 // Main runs the install and uninstall commands; args are what follows the command.
 func Main(op Op, args []string, stdout, stderr Writer) int { return mainCmd(op, args, stdout, stderr) }
 

@@ -129,6 +129,9 @@ func writeReport(id string, r *Report) error {
 	if err := writeAtomic(dir, name, b.Bytes()); err != nil {
 		return err
 	}
+	// The mod keeps one compose record per session too, and cannot delete files on Claude
+	// Code before 2.1.345; pruning both here keeps either directory from growing without end.
+	_ = prune(config.Path("state", "compose"), name, keepReports)
 	return prune(dir, name, keepReports)
 }
 
