@@ -21,8 +21,10 @@ import (
 // Values of the report's "action" field.
 const (
 	ActionNone        = "none"
+	ActionOff         = "off"
 	ActionNoConsent   = "no-consent"
 	ActionSpare       = "spare"
+	ActionInstalling  = "installing" // provisional: written before an install, upgrade or uninstall starts
 	ActionInstalled   = "installed"
 	ActionUpgraded    = "upgraded"
 	ActionUninstalled = "uninstalled"
@@ -37,9 +39,10 @@ const SurfaceOther = "other"
 const (
 	// maxInput caps the hook input. Claude Code sends a few hundred bytes.
 	maxInput = 1 << 20
-	// giveUpAfter is how many fresh installs of one unchanged target the hook makes
-	// before it decides something else keeps undoing them.
-	giveUpAfter = 2
+
+	// budget is how long the hook may take. Claude Code kills it at 30 seconds; stopping
+	// installs at 25 leaves time to roll back and write the report.
+	budget = 25 * time.Second
 )
 
 // inputTimeout bounds the wait for stdin. Claude Code writes the input at once; a pipe
@@ -53,6 +56,7 @@ var (
 	processTable  = proc.System
 	selfPid       = os.Getpid
 	selfExe       = executable
+	now           = time.Now // the clock of the give-up and back-off rules
 	targetFor     = install.TargetForCLI
 	installedIn   = install.Target.Installed
 	installTo     = install.Install
@@ -72,20 +76,33 @@ func Run(stdin io.Reader) {
 // run is Run without the redirection of fd 1 and fd 2, so tests can call it in-process.
 func run(stdin io.Reader) {
 	start := time.Now()
+	install.Deadline = start.Add(budget)
 	in, _ := readInput(stdin, inputTimeout) // without a session id there is no report to put the error in
-	if config.Off() {
-		return
-	}
 	r := &Report{
-		V:      1,
-		At:     start.UTC().Format(time.RFC3339),
-		Build:  build.Version,
-		Source: in.Source,
-		stage:  "start",
+		V:       1,
+		At:      start.UTC().Format(time.RFC3339),
+		Build:   build.Version,
+		Source:  in.Source,
+		stage:   "start",
+		session: in.SessionID,
+		start:   start,
 	}
 	r.guard(decide)
-	r.MS = time.Since(start).Milliseconds()
-	_ = writeReport(in.SessionID, r) // nowhere left to report a failure to write the report
+	_ = writeReport(in.SessionID, r.final()) // nowhere left to report a failure to write the report
+	housekeep(in.SessionID, r)
+}
+
+// housekeep is step 11. It runs after the final report is written, so a hook stopped
+// while pruning still leaves that report, and a panic here cannot change it.
+func housekeep(id string, r *Report) {
+	defer func() { _ = recover() }()
+	pruneSessions(id)
+	if r.Surface == install.KindDesktop {
+		// A Desktop update leaves the old version directory's backup behind, a clone of
+		// a CLI of about 300 MB. The hook runs at every Desktop session, so the backup goes
+		// without anyone having to run a command.
+		pruneBackups()
+	}
 }
 
 // silence points fd 1 and fd 2 at /dev/null. A SessionStart hook's stdout becomes model
@@ -141,7 +158,7 @@ func readInput(r io.Reader, timeout time.Duration) (input, error) {
 	}
 }
 
-// decide is design.md "The hook" steps 5 to 9.
+// decide is design.md "The hook", steps 5 to 10.
 func decide(r *Report) {
 	r.stage = "find-cli"
 	cli, err := proc.FindCLI(processTable(), selfPid())
@@ -150,7 +167,7 @@ func decide(r *Report) {
 		return
 	}
 	r.CLI = cli.Exe
-	m, pidOK := r.readMarker(cli)
+	m := r.readMarker(cli)
 
 	r.stage = "classify"
 	t, ok := targetFor(cli.Exe)
@@ -165,60 +182,160 @@ func decide(r *Report) {
 		r.Action = ActionNone
 		return
 	}
-	if pidOK && m.V != marker.Version {
-		r.Action = ActionNone
-		r.Error = fmt.Sprintf("the shim speaks marker protocol v=%d; this build understands v=%d and leaves it alone", m.V, marker.Version)
-		return
-	}
-	if n, ok := config.ReadSchema(); !ok || n > config.Schema {
-		r.Action = ActionNone
-		r.Error = fmt.Sprintf("%s does not hold a config schema this build understands (up to %d); a newer souffleur wrote it", config.Path("schema"), config.Schema)
-		return
-	}
 	decideDesktop(r, t, m)
-	pruneBackups()
 }
 
-// decideDesktop is step 8 for a Desktop CLI, plus the uninstall flow.
-//
-// The uninstall check comes first, before "marker valid and build equals ours":
-// every session of a working install passes that check, so in the order design.md lists
-// them a requested uninstall would never run.
+// decideDesktop is step 8 for a Desktop CLI, in design.md's order.
 func decideDesktop(r *Report, t install.Target, m marker.Marker) {
+	r.Action = ActionNone
+	// A requested restore comes before everything else: before "marker ours and build
+	// equals ours", which every session of a working install passes, and before `off`,
+	// which /souffleur desktop off does not undo. Restoring is an opt-out, and it agrees
+	// with everything passing through.
 	if config.Exists("uninstall") {
 		restore(r, t)
 		return
 	}
-	if r.Marker.Valid && m.Build == build.Version {
-		r.Action = ActionNone
+	if config.Off() {
+		r.Action = ActionOff
+		return
+	}
+	switch r.Marker.State {
+	case marker.StateUnknownProtocol:
+		r.Error = fmt.Sprintf("the shim speaks marker protocol v=%d; this build understands v=%d and leaves it alone (update the plugin)", m.V, marker.Version)
+		return
+	case marker.StateNewerSchema:
+		r.Error = fmt.Sprintf("the shim (build %s) understands config schema %d; this build understands %d and leaves it alone (update the plugin)", m.Build, m.Schema, config.Schema)
+		return
+	}
+	if n, ok := config.ReadSchema(); !ok || n > config.Schema {
+		r.Error = fmt.Sprintf("%s does not hold a config schema this build understands (up to %d); a newer souffleur wrote it", config.Path("schema"), config.Schema)
+		return
+	}
+	ours := r.Marker.State == marker.StateOurs
+	if ours && m.Build == build.Version {
+		return
+	}
+
+	r.stage = "inspect"
+	rec, installed, adopted := installedIn(t)
+	if installed {
+		if !ours {
+			// Started before the shim went in: Desktop keeps one CLI prewarmed.
+			r.Action = ActionSpare
+			return
+		}
+		upgrade(r, t, rec)
 		return
 	}
 	if !config.Exists("consent") {
 		r.Action = ActionNoConsent
 		return
 	}
-	r.stage = "inspect"
-	rec, ok, adopted := installedIn(t)
+	freshInstall(r, t, adopted)
+}
+
+// upgrade is step 8.6: our shim of another build is installed and runs this session.
+func upgrade(r *Report, t install.Target, rec install.Record) {
 	switch {
-	case ok && !r.Marker.Valid:
-		// Started before the shim went in: Desktop keeps one CLI prewarmed.
-		r.Action = ActionSpare
-	case ok && rec.Build == build.Version:
+	case rec.Build == build.Version:
 		// The shim on disk is already ours; this CLI started before it was upgraded.
-		r.Action = ActionNone
-	case ok || adopted:
-		runInstall(r, t)
+	case compareBuilds(rec.Build, build.Version) > 0:
+		// A newer shim is never replaced by an older hook, whatever consent says: a
+		// session can meet an older plugin build after a rollback or with a stale cache.
+		r.Error = fmt.Sprintf("installed build %s is newer than this build %s; the hook leaves it alone (update the plugin)", rec.Build, build.Version)
+	case !config.Exists("consent"):
+		r.Error = fmt.Sprintf("installed build %s, not upgraded: Desktop is not opted in", rec.Build)
 	default:
-		freshInstall(r, t)
+		h, size := loadHeal(t.Key), fileSize(t.Exe)
+		if !r.backedOff(t, h, size) {
+			r.attempt(t, "upgrade", &h, size)
+		}
 	}
+}
+
+// freshInstall is step 8.8: nothing of ours is in the version directory and consent is
+// given. adopted means an earlier tool's shim is there, which install takes over; that is
+// not a fresh install, so the give-up rule does not apply to it.
+func freshInstall(r *Report, t install.Target, adopted bool) {
+	r.stage = "give-up-rule"
+	h, size := loadHeal(t.Key), fileSize(t.Exe)
+	if r.backedOff(t, h, size) {
+		return
+	}
+	at := now()
+	if first, ok := h.givesUp(at); ok && !adopted {
+		r.Action = ActionGaveUp
+		r.Error = fmt.Sprintf("%s needed a third fresh install within %d days of the first (%s); something keeps undoing it, so the hook stopped reinstalling (%s)",
+			t.Key, int(giveUpWindow/(24*time.Hour)), first.UTC().Format(time.RFC3339), tryAgain(t.Key))
+		return
+	}
+	if r.attempt(t, "install", &h, size) != ActionInstalled {
+		return
+	}
+	h.installed(at)
+	if err := saveHeal(t.Key, h); err != nil {
+		r.note("could not record the install for the give-up rule: " + err.Error())
+	}
+}
+
+// backedOff is step 9: three failures in a row at one step against the same CLI file
+// stop the hook from trying again until the file changes or the state is cleared.
+func (r *Report) backedOff(t install.Target, h healState, size int64) bool {
+	step := h.backedOff(size)
+	if step == "" {
+		return false
+	}
+	r.Action = ActionGaveUp
+	r.Error = fmt.Sprintf("installing the shim into %s failed %d times in a row at step %s with the CLI file unchanged, so the hook stopped trying (%s)",
+		t.Key, h.Failures, step, tryAgain(t.Key))
+	return true
+}
+
+// attempt installs or upgrades t and records the outcome in the report and in the
+// back-off state. op is "install" or "upgrade". Install's step-by-step output goes into
+// the report on failure and nowhere else.
+func (r *Report) attempt(t install.Target, op string, h *healState, size int64) string {
+	r.stage = "self"
+	self, err := selfExe()
+	if err != nil {
+		r.fail(err, nil)
+		return ""
+	}
+	r.provisional(op)
+	r.stage = op
+	var out tailBuffer
+	action, err := installTo(t, self, &out)
+	if err != nil {
+		r.fail(err, out.Bytes())
+		// A busy lock says nothing about this directory; only real failures count.
+		if r.Action == ActionFailed {
+			h.failed(r.Step, size, now())
+			if err := saveHeal(t.Key, *h); err != nil {
+				r.note("could not record the failure for the back-off rule: " + err.Error())
+			}
+		}
+		return ""
+	}
+	if action == "" {
+		action = ActionNone
+	}
+	r.Action = action
+	if h.succeeded() && action != ActionInstalled {
+		// A fresh install saves the state itself, with its timestamp.
+		if err := saveHeal(t.Key, *h); err != nil {
+			r.note("could not reset the back-off state: " + err.Error())
+		}
+	}
+	return action
 }
 
 // restore uninstalls t when it holds a shim, then deletes the uninstall request once no
 // version directory on this machine holds one.
 func restore(r *Report, t install.Target) {
 	r.stage = "inspect"
-	r.Action = ActionNone
 	if _, ok, adopted := installedIn(t); ok || adopted {
+		r.provisional("uninstall")
 		r.stage = "uninstall"
 		var out tailBuffer
 		if err := uninstallFrom(t, &out); err != nil {
@@ -226,7 +343,7 @@ func restore(r *Report, t install.Target) {
 			return
 		}
 		r.Action = ActionUninstalled
-		clearHeal(t.Key) // a person asked for this; it does not count against the give-up rule
+		clearHeal(t.Key) // a person asked for this; it does not count against either rule
 	}
 	r.stage = "discover"
 	for _, other := range discover() {
@@ -239,70 +356,22 @@ func restore(r *Report, t install.Target) {
 	}
 }
 
-// freshInstall installs into a version directory that holds no shim, unless the give-up
-// rule says the last installs keep being undone.
-func freshInstall(r *Report, t install.Target) {
-	r.stage = "give-up-rule"
-	size := fileSize(t.Exe)
-	h := loadHeal(t.Key)
-	if h.FreshInstalls >= giveUpAfter && h.Size == size {
-		r.Action = ActionGaveUp
-		r.Error = fmt.Sprintf("%s needed a fresh install %d times in a row without changing; something else keeps restoring it, so the hook stopped (delete %s to try again)",
-			t.Key, h.FreshInstalls, healPath(t.Key))
-		return
-	}
-	if runInstall(r, t) != ActionInstalled {
-		return
-	}
-	if h.Size != size {
-		h = healState{} // a different file sits there now: count from zero
-	}
-	h.FreshInstalls++
-	h.Size = size
-	if err := saveHeal(t.Key, h); err != nil {
-		r.Step, r.Error = "give-up-rule", err.Error()
-	}
-}
-
-// runInstall installs or upgrades t and records the outcome. Install's step-by-step
-// output goes into the report on failure and nowhere else.
-func runInstall(r *Report, t install.Target) string {
-	r.stage = "self"
-	self, err := selfExe()
-	if err != nil {
-		r.fail(err, nil)
-		return ""
-	}
-	r.stage = "install"
-	var out tailBuffer
-	action, err := installTo(t, self, &out)
-	if err != nil {
-		r.fail(err, out.Bytes())
-		return ""
-	}
-	if action == "" {
-		action = ActionNone
-	}
-	r.Action = action
-	return action
-}
-
-// readMarker fills the report's marker and says whether its pid matches the CLI. Valid
-// in the report also requires a protocol this build understands.
-func (r *Report) readMarker(cli proc.Proc) (marker.Marker, bool) {
+// readMarker fills the report's marker for this CLI and returns what it parsed.
+func (r *Report) readMarker(cli proc.Proc) marker.Marker {
 	raw := os.Getenv(marker.Env)
+	m, state := marker.State(raw, cli.Pid, config.Schema)
+	r.Marker = MarkerReport{Present: raw != "", State: state, Valid: state == marker.StateOurs}
 	if raw == "" {
-		return marker.Marker{}, false
+		return m
 	}
-	r.Marker.Present = true
-	m, ok := marker.Parse(raw)
-	if !ok {
-		return m, false
+	r.Marker.Pid, r.Marker.Build, r.Marker.Mode, r.Marker.Why = m.Pid, m.Build, m.Mode, m.Why
+	r.Marker.SameDir = m.Dir == config.DirHash()
+	// Step 7. A marker without a dir comes from a shim older than the key; nothing can be
+	// told from it, so it gets no warning.
+	if state == marker.StateOurs && m.Dir != "" && !r.Marker.SameDir {
+		r.note(fmt.Sprintf("the shim reads another config directory than this hook (%s): SOUFFLEUR_DIR differs between Desktop's environment and Claude Code's; set it where Desktop is started (launchctl setenv) or nowhere", config.Dir()))
 	}
-	r.Marker.Build, r.Marker.Mode, r.Marker.Why = m.Build, m.Mode, m.Why
-	pidOK := m.ValidFor(cli.Pid, cli.PPid)
-	r.Marker.Valid = pidOK && m.V == marker.Version
-	return m, pidOK
+	return m
 }
 
 func executable() (string, error) {

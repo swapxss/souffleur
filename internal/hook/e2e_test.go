@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/install"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/marker"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/proc"
@@ -37,7 +38,7 @@ const (
 	helperEnv       = "SOUFFLEUR_HOOK_TEST_HELPER" // "cli" or "misbehave"
 	helperBinEnv    = "SOUFFLEUR_HOOK_TEST_BIN"    // the souffleur binary launch.sh runs
 	helperLaunchEnv = "SOUFFLEUR_HOOK_TEST_LAUNCH" // the launch script the stand-in CLI runs
-	helperMarkerEnv = "SOUFFLEUR_HOOK_TEST_MARKER" // "exec", "spawn", "inherited" or ""
+	helperMarkerEnv = "SOUFFLEUR_HOOK_TEST_MARKER" // "exec", "parent", "inherited" or ""
 
 	// devBuild is build.Version in a binary built without -ldflags.
 	devBuild = "dev"
@@ -96,13 +97,13 @@ func standInCLI() int {
 	switch os.Getenv(helperMarkerEnv) {
 	case "exec":
 		pid = os.Getpid()
-	case "spawn":
+	case "parent":
 		pid = os.Getppid()
 	case "inherited":
 		pid = 1
 	}
 	if pid != 0 {
-		os.Setenv(marker.Env, marker.Marker{V: 1, Build: devBuild, Mode: "rewrite", Why: "ok", Pid: pid, Schema: 1}.String())
+		os.Setenv(marker.Env, marker.Marker{V: 1, Build: devBuild, Mode: "rewrite", Why: "ok", Pid: pid, Schema: 1, Dir: config.DirHash()}.String())
 	} else {
 		os.Unsetenv(marker.Env)
 	}
@@ -292,28 +293,38 @@ func TestE2ETerminal(t *testing.T) {
 	}
 }
 
+// desktopCLIPath is where a stand-in CLI runs as Desktop's real CLI: the shim execs
+// claude.real with argv[0] set to its path.
+func (e *e2e) desktopCLIPath() string {
+	return filepath.Join(e.home, "Library", "Application Support", "Claude", "claude-code",
+		"2.1.345", "e2e7c90ab5e3", "claude.app", "Contents", "MacOS", "claude.real")
+}
+
 func TestE2EDesktopMarker(t *testing.T) {
 	tests := []struct {
 		mode               string
 		present, wantValid bool
+		state              string
 	}{
-		{"exec", true, true},
-		{"spawn", true, true},
-		{"inherited", true, false},
-		{"", false, false},
+		{"exec", true, true, marker.StateOurs},
+		// The shim always execs, so a marker naming the CLI's parent was set for another
+		// process.
+		{"parent", true, false, marker.StateInherited},
+		{"inherited", true, false, marker.StateInherited},
+		{"", false, false, marker.StateNone},
 	}
 	for _, tt := range tests {
 		t.Run("marker="+tt.mode, func(t *testing.T) {
 			e := newE2E(t)
-			cli := filepath.Join(e.home, "Library", "Application Support", "Claude", "claude-code",
-				"2.1.345", "e2e7c90ab5e3", "claude.app", "Contents", "MacOS", "claude.real")
+			cli := e.desktopCLIPath()
 			quiet(t, e.viaCLI(cli, tt.mode))
 			r, ok := e.report(session)
 			if !ok {
 				t.Fatal("no report")
 			}
-			if r.Marker.Present != tt.present || r.Marker.Valid != tt.wantValid || !samePath(r.CLI, cli) {
-				t.Fatalf("marker %+v cli %q; want present %v valid %v cli %s", r.Marker, r.CLI, tt.present, tt.wantValid, cli)
+			if r.Marker.Present != tt.present || r.Marker.Valid != tt.wantValid || r.Marker.State != tt.state ||
+				r.Marker.SameDir != tt.present || !samePath(r.CLI, cli) {
+				t.Fatalf("marker %+v cli %q; want present %v valid %v state %s cli %s", r.Marker, r.CLI, tt.present, tt.wantValid, tt.state, cli)
 			}
 			// Classification belongs to the install package; expect whatever it says.
 			wantSurface, wantAction := SurfaceOther, ActionNone
@@ -341,9 +352,15 @@ func TestE2EQuietWithoutWork(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
 		e := newE2E(t)
 		os.WriteFile(filepath.Join(e.dir, "off"), nil, 0o644)
-		quiet(t, e.exec(souffleurBin, hookInput(session), e.env(), "hook"))
-		if _, ok := e.report(session); ok {
-			t.Error("report written while off")
+		os.WriteFile(filepath.Join(e.dir, "consent"), nil, 0o644)
+		cli := e.desktopCLIPath()
+		quiet(t, e.viaCLI(cli, ""))
+		r, ok := e.report(session)
+		if _, known := install.TargetForCLI(cli); known && (!ok || r.Action != ActionOff) {
+			t.Fatalf("report %+v (written %v); want action off", r, ok)
+		}
+		if fileExists(strings.TrimSuffix(cli, ".real")+".staged") || fileExists(filepath.Join(e.dir, "state", "installs.jsonl")) {
+			t.Fatal("an install ran while off")
 		}
 	})
 	t.Run("empty stdin", func(t *testing.T) {

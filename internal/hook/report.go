@@ -39,16 +39,50 @@ type Report struct {
 	Error   string       `json:"error"`
 	MS      int64        `json:"ms"`
 
-	stage string // where decide is, so a failure or panic can name it
+	stage   string    // where decide is, so a failure or panic can name it
+	session string    // the session id, for the provisional report
+	start   time.Time // when the hook started, for ms
+	notes   []string  // facts that go into error after whatever the decision put there
 }
 
-// MarkerReport is what the hook saw of SOUFFLEUR_SHIM.
+// MarkerReport is what the hook saw of SOUFFLEUR_SHIM. State is one of the marker
+// package's states; it stays empty when the hook failed before it found the CLI, since a
+// marker's state depends on that CLI's pid. SameDir says whether the marker's dir hash is
+// that of the hook's own config directory.
 type MarkerReport struct {
 	Present bool   `json:"present"`
+	State   string `json:"state"`
 	Valid   bool   `json:"valid"`
+	Pid     int    `json:"pid"`
 	Build   string `json:"build"`
 	Mode    string `json:"mode"`
 	Why     string `json:"why"`
+	SameDir bool   `json:"sameDir"`
+}
+
+// note adds a fact to the report's error without hiding what the decision says there.
+func (r *Report) note(msg string) { r.notes = append(r.notes, msg) }
+
+// final is the report as written: the notes follow the decision's own error, so a
+// reader that prefixes error with step still puts the step before the error it belongs to.
+func (r *Report) final() *Report {
+	c := *r
+	parts := append([]string{}, r.notes...)
+	if c.Error != "" {
+		parts = append([]string{c.Error}, parts...)
+	}
+	c.Error = strings.Join(parts, "\n")
+	c.MS = time.Since(r.start).Milliseconds()
+	return &c
+}
+
+// provisional writes the report as it stands with action "installing" and the step about
+// to start. Claude Code kills a hook that outlives its timeout without warning; this way
+// a hook stopped mid-install still leaves a report saying where it was.
+func (r *Report) provisional(step string) {
+	c := r.final()
+	c.Action, c.Step = ActionInstalling, step
+	_ = writeReport(r.session, c) // the final write is what matters; nowhere to report this
 }
 
 // guard runs f and turns a panic into a failed report.
@@ -111,7 +145,8 @@ func validSessionID(id string) bool {
 	return true
 }
 
-// writeReport writes the report for a valid session id and prunes old ones.
+// writeReport writes the report for a valid session id. It does not prune: pruning
+// happens once, after the final report, in housekeep.
 func writeReport(id string, r *Report) error {
 	if !validSessionID(id) {
 		return nil
@@ -124,15 +159,17 @@ func writeReport(id string, r *Report) error {
 	if err := enc.Encode(r); err != nil {
 		return err
 	}
-	dir := config.Path("state", "sessions")
+	return writeAtomic(config.Path("state", "sessions"), id+".json", b.Bytes())
+}
+
+// pruneSessions keeps the newest keepReports session reports and compose records. The
+// mod keeps one compose record per session too, and cannot delete files on Claude Code
+// before 2.1.345, so the hook prunes both. The current session's files are never
+// candidates, however old: the mod still reads and rewrites them.
+func pruneSessions(id string) {
 	name := id + ".json"
-	if err := writeAtomic(dir, name, b.Bytes()); err != nil {
-		return err
-	}
-	// The mod keeps one compose record per session too, and cannot delete files on Claude
-	// Code before 2.1.345; pruning both here keeps either directory from growing without end.
+	_ = prune(config.Path("state", "sessions"), name, keepReports)
 	_ = prune(config.Path("state", "compose"), name, keepReports)
-	return prune(dir, name, keepReports)
 }
 
 // writeAtomic replaces dir/name in one rename, so the mod and status never read half a file.

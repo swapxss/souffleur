@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
+	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/install"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/marker"
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/proc"
@@ -35,10 +36,12 @@ type world struct {
 	home  string
 	table proc.Map
 
-	state map[string]fakeInstall    // install state by key
-	known map[string]install.Target // every target Discover lists
-	calls []string                  // "install <key>", "uninstall <key>"
-	reads int                       // how often the process table was asked for
+	state  map[string]fakeInstall    // install state by key
+	known  map[string]install.Target // every target Discover lists
+	calls  []string                  // "install <key>", "uninstall <key>"
+	reads  int                       // how often the process table was asked for
+	prunes int                       // how often install.PruneBackups was called
+	clock  time.Time                 // what the hook's now() returns; zero means the real clock
 
 	installOut    string
 	installErr    error
@@ -67,8 +70,10 @@ func newWorld(t *testing.T) *world {
 
 	// Put every seam back when the test ends, whatever the test changed.
 	p, s, e, tf, ii, it, uf, d, v := processTable, selfPid, selfExe, targetFor, installedIn, installTo, uninstallFrom, discover, build.Version
+	pb, nw, dl := pruneBackups, now, install.Deadline
 	t.Cleanup(func() {
 		processTable, selfPid, selfExe, targetFor, installedIn, installTo, uninstallFrom, discover, build.Version = p, s, e, tf, ii, it, uf, d, v
+		pruneBackups, now, install.Deadline = pb, nw, dl
 	})
 
 	processTable = func() proc.Table { w.reads++; return w.table }
@@ -79,6 +84,13 @@ func newWorld(t *testing.T) *world {
 	installTo = w.install
 	uninstallFrom = w.uninstall
 	discover = w.discover
+	pruneBackups = func() []string { w.prunes++; return nil }
+	now = func() time.Time {
+		if w.clock.IsZero() {
+			return time.Now()
+		}
+		return w.clock
+	}
 	build.Version = testBuild
 	return w
 }
@@ -183,9 +195,18 @@ func (w *world) exists(rel ...string) bool {
 	return err == nil
 }
 
-// setMarker sets SOUFFLEUR_SHIM as a shim with process id pid would have.
+// setMarker sets SOUFFLEUR_SHIM as a shim that exec'd the CLI with process id pid would
+// have, reading the same config directory as the hook.
 func (w *world) setMarker(pid int, b string) {
-	w.t.Setenv(marker.Env, marker.Marker{V: 1, Build: b, Mode: "rewrite", Why: "ok", Pid: pid, Schema: 1}.String())
+	w.t.Setenv(marker.Env, marker.Marker{V: 1, Build: b, Mode: "rewrite", Why: "ok", Pid: pid, Schema: 1, Dir: config.DirHash()}.String())
+}
+
+// desktopCLI is the process table of a Desktop session whose CLI (pid 400) runs as
+// claude.real: the shim exec'd it with argv[0] set to the real CLI's path.
+func (w *world) desktopCLI() {
+	w.procs(400,
+		proc.Proc{Pid: 400, PPid: 380, Exe: w.macOS("2.1.345", "e2e7c90ab5e3") + "/claude.real"},
+		proc.Proc{Pid: 380, PPid: 1, Exe: "/Applications/Claude.app/Contents/MacOS/Claude"})
 }
 
 func hookInput(id string) string {
@@ -250,7 +271,9 @@ func TestChains(t *testing.T) {
 			wantSurface: "other", wantAction: ActionNone,
 		},
 		{
-			name: "Desktop CLI the shim spawned (marker pid is the parent)",
+			// The shim always execs; a marker naming the CLI's parent was set for another
+			// process and inherited.
+			name: "marker pid is the CLI's parent",
 			setup: func(w *world) {
 				w.touch("consent")
 				w.recorded(key, testBuild)
@@ -261,7 +284,7 @@ func TestChains(t *testing.T) {
 					proc.Proc{Pid: 380, PPid: 1, Exe: desktopHelper})
 				w.setMarker(390, testBuild)
 			},
-			wantSurface: "desktop", wantKey: key, wantAction: ActionNone, wantPresent: true, wantValid: true,
+			wantSurface: "desktop", wantKey: key, wantAction: ActionSpare, wantPresent: true, wantValid: false,
 		},
 		{
 			name: "Desktop CLI the shim exec'd (marker pid is the CLI)",
@@ -308,14 +331,13 @@ func TestChains(t *testing.T) {
 			wantSurface: "desktop", wantKey: key, wantAction: ActionSpare, wantPresent: true, wantValid: false,
 		},
 		{
-			name: "SSH host CLI the shim spawned",
+			name: "SSH host CLI the shim exec'd",
 			setup: func(w *world) {
 				w.touch("consent")
 				w.procs(400,
-					proc.Proc{Pid: 400, PPid: 390, Exe: w.ccdCLI("2.1.345.real")},
-					proc.Proc{Pid: 390, PPid: 380, Exe: w.ccdCLI("2.1.345")},
+					proc.Proc{Pid: 400, PPid: 380, Exe: w.ccdCLI("2.1.345.real")},
 					proc.Proc{Pid: 380, PPid: 1, Exe: "/usr/sbin/sshd"})
-				w.setMarker(390, testBuild)
+				w.setMarker(400, testBuild)
 			},
 			wantSurface: "ssh", wantKey: "2.1.345", wantAction: ActionNone, wantPresent: true, wantValid: true,
 		},
@@ -346,11 +368,8 @@ func TestChains(t *testing.T) {
 			setup: func(w *world) {
 				w.touch("consent")
 				w.recorded(key, oldBuild)
-				m := w.macOS("2.1.345", "e2e7c90ab5e3")
-				w.procs(400,
-					proc.Proc{Pid: 400, PPid: 390, Exe: m + "/claude.real"},
-					proc.Proc{Pid: 390, PPid: 1, Exe: m + "/claude"})
-				w.setMarker(390, oldBuild)
+				w.desktopCLI()
+				w.setMarker(400, oldBuild)
 			},
 			wantSurface: "desktop", wantKey: key, wantAction: ActionUpgraded, wantPresent: true, wantValid: true,
 			wantCalls: []string{"install " + key},
@@ -437,14 +456,14 @@ func TestReportFields(t *testing.T) {
 	if got := keys(raw); !sameSet(got, wantTop) {
 		t.Errorf("report keys %q, want %q", got, wantTop)
 	}
-	if got := keys(raw["marker"].(map[string]any)); !sameSet(got, []string{"present", "valid", "build", "mode", "why"}) {
+	if got := keys(raw["marker"].(map[string]any)); !sameSet(got, []string{"present", "state", "valid", "pid", "build", "mode", "why", "sameDir"}) {
 		t.Errorf("marker keys %q", got)
 	}
 	r, _ := w.report(session)
 	if _, err := time.Parse(time.RFC3339, r.At); err != nil || !strings.HasSuffix(r.At, "Z") {
 		t.Errorf("at %q is not RFC 3339 UTC", r.At)
 	}
-	want := MarkerReport{Present: true, Valid: true, Build: testBuild, Mode: "rewrite", Why: "ok"}
+	want := MarkerReport{Present: true, State: marker.StateOurs, Valid: true, Pid: 400, Build: testBuild, Mode: "rewrite", Why: "ok", SameDir: true}
 	if r.V != 1 || r.Build != testBuild || r.Source != "startup" || r.Marker != want || r.Action != ActionNone || r.MS < 0 {
 		t.Errorf("report %+v", r)
 	}
@@ -515,9 +534,8 @@ func TestActions(t *testing.T) {
 			name: "shim on disk already ours, this CLI started before the upgrade",
 			setup: func(w *world, key string) {
 				w.recorded(key, testBuild)
-				w.table[400] = proc.Proc{Pid: 400, PPid: 390, Exe: w.macOS("2.1.345", "e2e7c90ab5e3") + "/claude.real"}
-				w.table[390] = proc.Proc{Pid: 390, PPid: 1, Exe: w.macOS("2.1.345", "e2e7c90ab5e3") + "/claude"}
-				w.setMarker(390, oldBuild)
+				w.desktopCLI()
+				w.setMarker(400, oldBuild)
 			},
 			wantAction: ActionNone,
 		},
@@ -576,16 +594,36 @@ func TestActions(t *testing.T) {
 	}
 }
 
+// TestOff: with `off` a Desktop session installs and upgrades nothing and says why in its
+// report (contract#1: before v2 the hook returned without a report, and status blamed a
+// hook that did not run).
 func TestOff(t *testing.T) {
-	w, _ := desktopWorld(t)
-	w.touch("off")
-	run(strings.NewReader(hookInput(session)))
-	if _, ok := w.report(session); ok {
-		t.Error("report written while off")
-	}
-	if w.reads != 0 || len(w.calls) != 0 {
-		t.Errorf("off: table read %d times, calls %q", w.reads, w.calls)
-	}
+	t.Run("nothing installed", func(t *testing.T) {
+		w, key := desktopWorld(t)
+		w.touch("off")
+		r := w.runHook()
+		if r.Action != ActionOff || r.Surface != install.KindDesktop || r.Key != key || len(w.calls) != 0 {
+			t.Errorf("action %q surface %q key %q calls %q; want off, desktop, %s, none", r.Action, r.Surface, r.Key, w.calls, key)
+		}
+	})
+	t.Run("older shim installed", func(t *testing.T) {
+		w, key := desktopWorld(t)
+		w.touch("off")
+		w.recorded(key, oldBuild)
+		w.desktopCLI()
+		w.setMarker(400, oldBuild)
+		if r := w.runHook(); r.Action != ActionOff || len(w.calls) != 0 {
+			t.Errorf("action %q calls %q; want off and no upgrade", r.Action, w.calls)
+		}
+	})
+	t.Run("terminal session", func(t *testing.T) {
+		w := newWorld(t)
+		w.touch("off")
+		w.procs(400, proc.Proc{Pid: 400, PPid: 1, Exe: "/usr/local/bin/claude"})
+		if r := w.runHook(); r.Surface != SurfaceOther || r.Action != ActionNone {
+			t.Errorf("surface %q action %q; want other, none", r.Surface, r.Action)
+		}
+	})
 }
 
 func TestUninstall(t *testing.T) {
@@ -638,6 +676,16 @@ func TestUninstall(t *testing.T) {
 			wantAction: ActionUninstalled, wantCalls: []string{"uninstall 2.1.345-e2e7c90ab5e3"},
 		},
 		{
+			name: "runs while off (hook#2)",
+			setup: func(w *world, key string) {
+				w.recorded(key, testBuild)
+				w.desktopCLI()
+				w.setMarker(400, testBuild)
+				w.touch("off")
+			},
+			wantAction: ActionUninstalled, wantCalls: []string{"uninstall 2.1.345-e2e7c90ab5e3"},
+		},
+		{
 			name: "runs without consent",
 			setup: func(w *world, key string) {
 				w.recorded(key, testBuild)
@@ -667,7 +715,7 @@ func TestUninstall(t *testing.T) {
 			w, key := desktopWorld(t)
 			w.touch("uninstall")
 			os.MkdirAll(filepath.Join(w.dir, "state", "heal"), 0o755)
-			os.WriteFile(healPath(key), []byte(`{"v":1,"freshInstalls":1,"size":-1}`), 0o644)
+			os.WriteFile(healPath(key), []byte(`{"v":1,"freshInstalls":["2026-12-01T12:00:00Z"]}`), 0o644)
 			tt.setup(w, key)
 			r := w.runHook()
 			if r.Action != tt.wantAction {
@@ -686,47 +734,57 @@ func TestUninstall(t *testing.T) {
 	}
 }
 
+// TestGiveUp is design.md step 10: a third fresh install needed within 7 days of the
+// first of the last three stops the hook; the window moves on with time.
 func TestGiveUp(t *testing.T) {
 	w, key := desktopWorld(t)
-	m := w.macOS("2.1.345", "e2e7c90ab5e3")
-	if err := os.MkdirAll(m, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(m, "claude")
-	os.WriteFile(exe, []byte("original CLI"), 0o755)
-
+	const day = 24 * time.Hour
+	first := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	w.clock = first
 	undo := func() { delete(w.state, key) } // something restores the original behind our back
-	for i, want := range []string{ActionInstalled, ActionInstalled, ActionGaveUp, ActionGaveUp} {
+
+	steps := []struct {
+		after time.Duration // since first
+		want  string
+	}{
+		{0, ActionInstalled},
+		{3 * day, ActionInstalled},
+		{6 * day, ActionGaveUp}, // third within 7 days of the first
+		{6*day + time.Hour, ActionGaveUp},
+		{7*day + time.Hour, ActionInstalled}, // the first left the window; the second (day 3) is now the first of three
+		{9 * day, ActionGaveUp},              // within 7 days of day 3
+	}
+	for i, s := range steps {
+		w.clock = first.Add(s.after)
 		r := w.runHook()
-		if r.Action != want {
-			t.Fatalf("run %d: action %q, want %q (error %q)", i+1, r.Action, want, r.Error)
+		if r.Action != s.want {
+			t.Fatalf("session %d (day %.1f): action %q, want %q (error %q)", i+1, s.after.Hours()/24, r.Action, s.want, r.Error)
 		}
-		if want == ActionGaveUp && !strings.Contains(r.Error, healPath(key)) {
-			t.Errorf("gave-up error %q does not say which file to delete", r.Error)
+		if s.want == ActionGaveUp && !strings.Contains(r.Error, healPath(key)) {
+			t.Errorf("gave-up error %q does not name the file to delete", r.Error)
 		}
 		undo()
 	}
-	if len(w.calls) != 2 {
-		t.Fatalf("install calls %q, want 2", w.calls)
+	if len(w.calls) != 3 {
+		t.Fatalf("install calls %q, want 3", w.calls)
 	}
 
-	// A different file at the same path is a new start, not an undone install.
-	os.WriteFile(exe, []byte("a different CLI build"), 0o755)
+	// Deleting the heal file tries again at once.
+	os.Remove(healPath(key))
 	if r := w.runHook(); r.Action != ActionInstalled {
-		t.Fatalf("after the file changed: action %q, want installed", r.Action)
-	}
-	if h := loadHeal(key); h.FreshInstalls != 1 || h.Key != key {
-		t.Fatalf("heal state %+v, want one fresh install", h)
+		t.Fatalf("after the heal file was deleted: action %q", r.Action)
 	}
 
-	// Upgrades do not count as fresh installs.
+	// Upgrades are not fresh installs.
+	before := loadHeal(key).FreshInstalls
 	w.recorded(key, oldBuild)
+	w.desktopCLI()
 	w.setMarker(400, oldBuild)
 	if r := w.runHook(); r.Action != ActionUpgraded {
 		t.Fatalf("upgrade: action %q", r.Action)
 	}
-	if h := loadHeal(key); h.FreshInstalls != 1 {
-		t.Fatalf("heal state after upgrade %+v", h)
+	if got := loadHeal(key).FreshInstalls; !reflect.DeepEqual(got, before) {
+		t.Fatalf("an upgrade changed the fresh installs from %q to %q", before, got)
 	}
 }
 
