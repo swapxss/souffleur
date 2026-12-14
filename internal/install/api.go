@@ -70,7 +70,9 @@ func (e *StepError) Unwrap() error { return e.Err }
 var ErrBusy = errors.New("another install holds the lock")
 
 // TargetForCLI maps the executable path of a running CLI (claude, claude.real, F or F.real)
-// to its target. ok is false for anything that is not a Desktop or SSH-host CLI.
+// to its target. ok is false for anything that is not a Desktop or SSH-host CLI: a Desktop CLI
+// sits under Desktop's own claude-code directory (in the home directory, compared with
+// symlinks resolved), whatever else has the same shape.
 func TargetForCLI(exe string) (t Target, ok bool) { return targetForCLI(exe) }
 
 // Discover lists every target on this machine: Desktop version directories on macOS,
@@ -81,7 +83,9 @@ func Discover() []Target { return discover() }
 // it: .souffleur.json, claude.real (F.real), and a claude (F) that is not original-sized;
 // rec is then the record. adopted is true when claude.real and a shim-sized claude are
 // there without a record (an earlier tool). A record or claude.real beside an
-// original-sized claude is neither: the original was put back, and Install recovers it.
+// original-sized claude is neither: the original was put back, and Install recovers it. A
+// shim-sized claude without claude.real is neither too, record or not: it is broken, Install
+// refuses it and Uninstall restores it from the backup.
 func (t Target) Installed() (rec Record, ok bool, adopted bool) { return t.installed() }
 
 // Install installs into t, or upgrades the shim when another build is installed.

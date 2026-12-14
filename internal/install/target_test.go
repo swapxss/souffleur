@@ -28,11 +28,11 @@ func TestTargetForCLI(t *testing.T) {
 		{filepath.Join(macos, "claude"), desktop, true},
 		{filepath.Join(macos, "claude.real"), desktop, true},
 		{filepath.Join(macos, "..", "MacOS", "claude"), desktop, true},
-		// Desktop's layout is recognised by shape, wherever the claude-code directory is.
-		{"/elsewhere/claude-code/1.0.0/abc/claude.app/Contents/MacOS/claude", Target{
-			Kind: KindDesktop, Key: "1.0.0-abc", Root: "/elsewhere/claude-code/1.0.0/abc",
-			App: "/elsewhere/claude-code/1.0.0/abc/claude.app", Exe: "/elsewhere/claude-code/1.0.0/abc/claude.app/Contents/MacOS/claude",
-		}, true},
+		// Desktop's shape elsewhere than Desktop's claude-code directory is not a target:
+		// PruneBackups would take its backup at the next Desktop session.
+		{"/elsewhere/claude-code/1.0.0/abc/claude.app/Contents/MacOS/claude", Target{}, false},
+		{filepath.Join(home, "Library", "Application Support", "Claude-beta", "claude-code", "2.1.345", "e2e7c90ab5e3",
+			"claude.app", "Contents", "MacOS", "claude"), Target{}, false},
 		{filepath.Join(macos, "claude.staged"), Target{}, false},
 		{filepath.Join(macos, "node"), Target{}, false},
 		{"/elsewhere/other/1.0.0/abc/claude.app/Contents/MacOS/claude", Target{}, false},

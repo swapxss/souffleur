@@ -210,8 +210,18 @@ func sandbox(t *testing.T) (home string, tools *fakeTools) {
 // signature so restore has every kind of entry to deal with.
 func fakeDesktop(t *testing.T, home, version, hash string) Target {
 	t.Helper()
-	root := filepath.Join(home, "Library", "Application Support", "Claude", "claude-code", version, hash)
-	app := filepath.Join(root, "claude.app")
+	exe := fakeBundle(t, filepath.Join(home, "Library", "Application Support", "Claude", "claude-code"), version, hash)
+	tg, ok := TargetForCLI(exe)
+	if !ok {
+		t.Fatalf("fixture is not a target: %s", exe)
+	}
+	return tg
+}
+
+// fakeBundle builds <cc>/<version>/<hash>/claude.app and returns the path of its claude.
+func fakeBundle(t *testing.T, cc, version, hash string) string {
+	t.Helper()
+	app := filepath.Join(cc, version, hash, "claude.app")
 	write(t, filepath.Join(app, "Contents", "Info.plist"), "<plist>fake bundle</plist>", 0o644)
 	write(t, filepath.Join(app, "Contents", "MacOS", "claude"), machO(4096, version), 0o755)
 	write(t, filepath.Join(app, "Contents", "_CodeSignature", "CodeResources"), "original seal", 0o644)
@@ -219,11 +229,7 @@ func fakeDesktop(t *testing.T, home, version, hash string) Target {
 	if err := os.Symlink("data.bin", filepath.Join(app, "Contents", "Resources", "current")); err != nil {
 		t.Fatal(err)
 	}
-	tg, ok := TargetForCLI(filepath.Join(app, "Contents", "MacOS", "claude"))
-	if !ok {
-		t.Fatalf("fixture is not a target: %s", app)
-	}
-	return tg
+	return filepath.Join(app, "Contents", "MacOS", "claude")
 }
 
 // fakeSSH builds one file in the SSH host directory.

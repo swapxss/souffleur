@@ -2,6 +2,7 @@ package install
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -179,6 +180,120 @@ func TestStatusShowsTargetsAndNewestReports(t *testing.T) {
 	for _, old := range []string{"session-2", "session-1", "session-0"} {
 		if strings.Contains(s, old) {
 			t.Errorf("status shows %s, older than the 5 newest:\n%s", old, s)
+		}
+	}
+}
+
+// final#2: status worded the marker from present and valid alone, so a newer shim read as
+// "inherited", and printed "failed at" whenever a report had a step or an error, so a
+// gave-up, a busy lock or a provisional report read as a failure. The marker state is read
+// and worded as /souffleur status words it, and the error as each action means it.
+func TestStatusWordsEveryMarkerStateAndAction(t *testing.T) {
+	parse := func(js string) sessionReport {
+		t.Helper()
+		var rep sessionReport
+		if err := json.Unmarshal([]byte(js), &rep); err != nil {
+			t.Fatalf("%v: %s", err, js)
+		}
+		return rep
+	}
+	markers := []struct {
+		name, marker, want, not string
+	}{
+		{"none", `{"present":false,"state":"none","valid":false,"pid":0}`, "none (the session did not start through a shim)", ""},
+		{"inherited", `{"present":true,"state":"inherited","valid":false,"pid":390,"build":"0.1.0+3c91ecc"}`,
+			"inherited from another process, not this session's shim", ""},
+		{"unknown protocol", `{"present":true,"state":"unknown-protocol","valid":false,"v":2,"schema":1,"pid":400,"build":"9.0.0+fffffff"}`,
+			"a newer shim with marker protocol v=2 runs this session; left alone, update the plugin", "inherited"},
+		{"unknown protocol, no number", `{"present":true,"state":"unknown-protocol","valid":false}`,
+			"a newer shim with a marker protocol this build does not know runs this session", "inherited"},
+		{"newer schema", `{"present":true,"state":"newer-schema","valid":false,"v":1,"schema":2,"pid":400}`,
+			"a newer shim that understands a newer config schema (2) runs this session; left alone, update the plugin", "inherited"},
+		{"ours", `{"present":true,"state":"ours","valid":true,"v":1,"schema":1,"pid":400,"build":"0.1.0+3c91ecc","mode":"rewrite","why":"ok","sameDir":true}`,
+			"rewrite/ok, build 0.1.0+3c91ecc", "another config directory"},
+		{"ours, another directory", `{"present":true,"state":"ours","valid":true,"build":"0.1.0+3c91ecc","mode":"rewrite","why":"ok","sameDir":false}`,
+			"rewrite/ok, build 0.1.0+3c91ecc; it reads another config directory than the hook", ""},
+		{"ours, a shim without dir", `{"present":true,"state":"ours","valid":true,"build":"0.1.0+3c91ecc","mode":"passthrough","why":"off"}`,
+			"passthrough/off, build 0.1.0+3c91ecc", "another config directory"},
+		{"ours, older than the plugin", `{"present":true,"state":"ours","valid":true,"build":"0.0.9+aaaaaaa","mode":"rewrite","why":"ok"}`,
+			"rewrite/ok, build 0.0.9+aaaaaaa; the plugin is at 0.1.0+3c91ecc", ""},
+		{"before states, no marker", `{"present":false,"valid":false}`, "none (the session did not start through a shim)", ""},
+		{"before states, valid", `{"present":true,"valid":true,"build":"0.1.0+3c91ecc","mode":"rewrite","why":"ok"}`, "rewrite/ok, build 0.1.0+3c91ecc", ""},
+		{"before states, not valid", `{"present":true,"valid":false}`, "inherited from another process", ""},
+		{"a state this build does not know", `{"present":true,"state":"from-the-future"}`, "state from-the-future", ""},
+	}
+	for _, m := range markers {
+		got := describeMarker(parse(`{"build":"0.1.0+3c91ecc","action":"none","marker":` + m.marker + `}`))
+		if !strings.Contains(got, m.want) || (m.not != "" && strings.Contains(got, m.not)) {
+			t.Errorf("marker %s: %q, want %q without %q", m.name, got, m.want, m.not)
+		}
+	}
+
+	// Each action through status's own printer, from a report as the hook writes it.
+	sandbox(t)
+	dir := config.Path("state", "sessions")
+	actions := []struct {
+		action, step, err string
+		want              []string
+	}{
+		{"none", "", "", nil},
+		{"none", "", "the shim speaks marker protocol v=2", []string{"note: the shim speaks marker protocol v=2"}},
+		{"off", "", "", nil},
+		{"no-consent", "", "", nil},
+		{"spare", "", "", nil},
+		{"installing", "install", "", []string{"the hook was stopped mid-install; the next Desktop session tries again"}},
+		{"installing", "upgrade", "the shim reads another config directory", []string{
+			"the hook was stopped mid-upgrade; the next Desktop session tries again", "note: the shim reads another config directory"}},
+		{"installing", "uninstall", "", []string{"the hook was stopped mid-uninstall; the next Desktop session tries again"}},
+		{"installed", "", "", nil},
+		{"upgraded", "", "", nil},
+		{"uninstalled", "remove-uninstall-file", "EACCES", []string{"note: remove-uninstall-file: EACCES"}},
+		{"busy", "install", "another install holds the lock", []string{"note: install: another install holds the lock"}},
+		{"gave-up", "give-up-rule", "delete /cfg/state/heal/k.json to try again", []string{"note: give-up-rule: delete /cfg/state/heal/k.json to try again"}},
+		{"failed", "seal", "codesign: boom\n--- output ---\nseal failed", []string{"failed at seal: codesign: boom\n        --- output ---\n        seal failed"}},
+		{"failed", "", "", []string{"failed at -: -"}},
+	}
+	for _, a := range actions {
+		os.RemoveAll(dir)
+		rep, _ := json.Marshal(map[string]any{
+			"v": 1, "at": "2026-12-14T05:00:00Z", "build": "1.0.0+test", "source": "startup", "surface": "desktop",
+			"cli": "/x/claude", "key": "2.1.345-e2e7c90ab5e3", "action": a.action, "step": a.step, "error": a.err, "ms": 12,
+			"marker": map[string]any{"present": false, "state": "none", "valid": false, "v": 0, "schema": 0, "pid": 0, "build": "", "mode": "", "why": ""},
+		})
+		write(t, filepath.Join(dir, "s.json"), string(rep), 0o644)
+		var out bytes.Buffer
+		printSessions(&out, 1)
+		// What follows the report's header and marker lines.
+		lines := strings.SplitN(out.String(), "\n", 3)
+		got := strings.TrimSuffix(lines[len(lines)-1], "\n")
+		want := ""
+		for i, w := range a.want {
+			if i > 0 {
+				want += "\n"
+			}
+			want += "      " + w
+		}
+		if len(lines) != 3 || got != want {
+			t.Errorf("action %s step %q error %q:\n%s\nwant under the marker line:\n%s", a.action, a.step, a.err, out.String(), want)
+		}
+		if a.action != "failed" && strings.Contains(out.String(), "failed at") {
+			t.Errorf("action %s reads as a failure:\n%s", a.action, out.String())
+		}
+	}
+
+	// Through status, as the hook writes a report: the error's further lines stay indented.
+	os.RemoveAll(dir)
+	write(t, config.Path("state", "sessions", "s-1.json"), `{"v":1,"at":"2026-12-14T05:00:00Z","build":"1.0.0+test","source":"startup",
+		"surface":"desktop","key":"2.1.345-e2e7c90ab5e3","marker":{"present":true,"state":"newer-schema","valid":false,"v":1,"schema":2,"pid":400},
+		"action":"failed","step":"seal","error":"codesign: boom\nsecond line","ms":12}`, 0o644)
+	var out bytes.Buffer
+	Status(&out)
+	for _, want := range []string{
+		"marker: a newer shim that understands a newer config schema (2) runs this session",
+		"      failed at seal: codesign: boom\n        second line\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("status lacks %q:\n%s", want, out.String())
 		}
 	}
 }

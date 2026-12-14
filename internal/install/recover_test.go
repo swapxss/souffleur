@@ -357,6 +357,137 @@ func TestUninstallRefusesWhenTheCLIIsGone(t *testing.T) {
 	}
 }
 
+// final#1: a shim-sized claude whose claude.real and record are both gone read as "not
+// installed": uninstall said "nothing installed", status and doctor saw nothing wrong, and
+// Desktop could not start that version (the shim exits 127 without its real CLI). It is
+// broken whether or not a record is there: install refuses it at check, status and doctor
+// flag it, and uninstall restores the bundle from the backup in state/originals/<key>.
+func TestShimWithoutRealOrRecordIsBroken(t *testing.T) {
+	home, _ := sandbox(t)
+	tg := fakeDesktop(t, home, "2.1.345", "e2e7c90ab5e3")
+	self := fakeSelf(t, home)
+	pristine := snapshot(t, tg.Root)
+	if _, err := Install(tg, self, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Lose claude.real and the record; the shim stays.
+	if err := errors.Join(os.Remove(tg.realPath()), os.Remove(tg.recordPath())); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(readFile(t, tg.Exe), "#!/fake/shim") {
+		t.Fatal("claude is not the shim")
+	}
+
+	if f := tg.inspect(); f.state != stateBroken {
+		t.Fatalf("state %d (cli %s, real %v, record %v), want broken", f.state, f.cli, f.real, f.hasRec)
+	}
+	if _, ok, adopted := tg.Installed(); ok || adopted {
+		t.Fatalf("Installed() = ok %v, adopted %v", ok, adopted)
+	}
+	var out bytes.Buffer
+	_, err := Install(tg, self, &out)
+	if err == nil || stepOf(t, err) != "check" || !strings.Contains(err.Error(), "run souffleur uninstall") ||
+		!strings.Contains(err.Error(), "too small to be the CLI") {
+		t.Fatalf("Install = %v, want a check failure pointing at uninstall\n%s", err, out.String())
+	}
+	var st bytes.Buffer
+	Status(&st)
+	if !strings.Contains(st.String(), "broken: claude.real is missing beside a claude too small to be the CLI") {
+		t.Errorf("status does not call the target broken:\n%s", st.String())
+	}
+	var doc bytes.Buffer
+	if code := Doctor(&doc); code == 0 || !strings.Contains(doc.String(), "PROBLEM  claude.real is missing beside") {
+		t.Errorf("doctor exit %d, want the broken target as a problem:\n%s", code, doc.String())
+	}
+
+	// Uninstall without a path takes it, and restores it from the backup.
+	var stdout, stderr bytes.Buffer
+	if code := Main(OpUninstall, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("uninstall exit %d\n%s%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "nothing installed") || !strings.Contains(stdout.String(), "restored") {
+		t.Errorf("uninstall output:\n%s", stdout.String())
+	}
+	sameTree(t, "after uninstall", pristine, snapshot(t, tg.Root))
+	if exists(backupDir(tg.Key)) {
+		t.Error("the backup is still there after the bundle was restored from it")
+	}
+	if l := lastLog(t); l.Op != "uninstall" || l.Action != actionUninstalled || l.Layout != LayoutResign {
+		t.Errorf("installs.jsonl: %+v", l)
+	}
+	doc.Reset()
+	if code := Doctor(&doc); code != 0 {
+		t.Errorf("doctor after the restore exit %d:\n%s", code, doc.String())
+	}
+}
+
+// final#1, without a backup: uninstall cannot bring the CLI back and says so, on macOS and
+// on an SSH host.
+func TestShimWithoutRealOrBackupNamesTheWayOut(t *testing.T) {
+	home, _ := sandbox(t)
+	tg := fakeDesktop(t, home, "2.1.345", "e2e7c90ab5e3")
+	ssh := fakeSSH(t, home, "2.1.345-0123456789ab")
+	self := fakeSelf(t, home)
+	for _, x := range []Target{tg, ssh} {
+		write(t, x.Exe, "#!/fake/shim\n", 0o755)
+		if f := x.inspect(); f.state != stateBroken {
+			t.Fatalf("%s: state %d, want broken", x.Key, f.state)
+		}
+		_, err := Install(x, self, nil)
+		if err == nil || stepOf(t, err) != "check" || !strings.Contains(err.Error(), "run souffleur uninstall") {
+			t.Errorf("%s: Install = %v, want a check failure pointing at uninstall", x.Key, err)
+		}
+		err = Uninstall(x, nil)
+		if err == nil || stepOf(t, err) != "restore" || !strings.Contains(err.Error(), "the CLI file is gone") {
+			t.Errorf("%s: Uninstall = %v, want a restore failure saying the CLI is gone", x.Key, err)
+		}
+	}
+}
+
+// final#5: the hook classified a Desktop-shaped CLI anywhere as desktop and installed into
+// it, while PruneBackups keeps only the backups of version directories under Desktop's own
+// claude-code directory, so the next Desktop session deleted that backup. Only Desktop's own
+// directory is desktop now, spelled through a symlink or not.
+func TestPruneOutsideDesktopRoot(t *testing.T) {
+	home, _ := sandbox(t)
+	live := fakeDesktop(t, home, "2.1.345", "e2e7c90ab5e3")
+	beta := filepath.Join(home, "Library", "Application Support", "Claude-beta", "x", "claude-code")
+	exe := fakeBundle(t, beta, "2.1.400", "abcdefabcdef")
+	root := filepath.Join(beta, "2.1.400", "abcdefabcdef")
+	pristine := snapshot(t, root)
+	for _, p := range []string{exe, exe + realSuffix} {
+		if got, ok := TargetForCLI(p); ok {
+			t.Errorf("TargetForCLI(%s) = %+v, want no target outside %s", p, got, desktopRoot())
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Main(OpInstall, []string{root}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "is not a Desktop CLI") {
+		t.Errorf("install %s: exit %d\n%s%s", root, code, stdout.String(), stderr.String())
+	}
+	sameTree(t, "the bundle outside Desktop's directory", pristine, snapshot(t, root))
+	if exists(backupDir("2.1.400-abcdefabcdef")) {
+		t.Error("a backup was taken of a bundle outside Desktop's directory")
+	}
+
+	if _, err := Install(live, fakeSelf(t, home), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := PruneBackups(); len(got) != 0 || !hasBackup(live.Key) {
+		t.Fatalf("PruneBackups() = %v; the installed version's backup must stay", got)
+	}
+
+	// Desktop's own directory reached through a symlinked home is the same target, spelled
+	// as Discover spells it.
+	link := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(link, "Library", "Application Support", "Claude", "claude-code", "2.1.345", "e2e7c90ab5e3", "claude.app", "Contents", "MacOS", "claude.real")
+	if got, ok := TargetForCLI(via); !ok || got != live {
+		t.Errorf("TargetForCLI(%s) = %+v, %v; want %+v", via, got, ok, live)
+	}
+}
+
 // install#4: after the earlier tool's own restore, "already moved back" is right because
 // claude is original-sized again.
 func TestUninstallAcceptsAlreadyMovedBack(t *testing.T) {

@@ -111,8 +111,9 @@ func (r *run) seq(steps ...step) error {
 	for _, s := range steps {
 		began := time.Now()
 		detail, err := s.do()
-		// Durations show where the hook's ten seconds go: on a 250 MB CLI the preflight's
-		// first launch of a freshly signed binary takes most of them.
+		// Durations show where the hook's budget goes (installs stop at 25 of Claude Code's 30
+		// seconds): on a 300 MB CLI the preflight, the first launch of a freshly signed binary,
+		// takes the largest share.
 		detail += fmt.Sprintf(" (%.2f s)", time.Since(began).Seconds())
 		if err == nil && stepHook != nil {
 			err = stepHook(s.name)

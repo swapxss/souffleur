@@ -328,11 +328,15 @@ func uninstallDesktop(r *run) (action, layout string, err error) {
 		r.printf("  %-12s %snothing installed\n", "check", left)
 		return actionNone, "", errors.Join(err, removeIfExists(healPath(t.Key)))
 	}
+	bs := verifiedBackups(t, f.rec)
 	layout = f.rec.Layout
 	if f.state != statePutBack && !f.recOK {
+		// Without a record, a verified backup of ours says whose install this was.
 		layout = LayoutResignAdopted
+		if bs.ok != nil {
+			layout = LayoutResign
+		}
 	}
-	bs := verifiedBackups(t, f.rec)
 	var steps []step
 	var cleanup func()
 	if f.state == statePutBack && bs.ok == nil {

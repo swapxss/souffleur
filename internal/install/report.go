@@ -83,10 +83,11 @@ func yesNo(b bool) string {
 	return "no"
 }
 
-// sessionReport is what the hook writes to state/sessions/<id>.json; only the fields
-// status prints.
+// sessionReport is what the hook writes to state/sessions/<id>.json (internal/hook's
+// Report); only the fields status prints.
 type sessionReport struct {
 	At      string `json:"at"`
+	Build   string `json:"build"`
 	Source  string `json:"source"`
 	Surface string `json:"surface"`
 	Key     string `json:"key"`
@@ -95,10 +96,14 @@ type sessionReport struct {
 	Error   string `json:"error"`
 	Marker  struct {
 		Present bool   `json:"present"`
+		State   string `json:"state"` // empty in a report from before marker states
 		Valid   bool   `json:"valid"`
+		V       int    `json:"v"`
+		Schema  int    `json:"schema"`
 		Build   string `json:"build"`
 		Mode    string `json:"mode"`
 		Why     string `json:"why"`
+		SameDir *bool  `json:"sameDir"` // absent when the marker had no dir
 	} `json:"marker"`
 }
 
@@ -141,21 +146,80 @@ func printSessions(w io.Writer, n int) {
 		fmt.Fprintf(w, "  %s  %s  %s %s  %s  %s\n", orDash(rep.At), id, orDash(rep.Source), orDash(rep.Surface),
 			orDash(rep.Key), orDash(rep.Action))
 		fmt.Fprintf(w, "      marker: %s\n", describeMarker(rep))
-		if rep.Step != "" || rep.Error != "" {
-			fmt.Fprintf(w, "      failed at %s: %s\n", orDash(rep.Step), rep.Error)
+		for _, l := range describeOutcome(rep) {
+			fmt.Fprintf(w, "      %s\n", strings.ReplaceAll(l, "\n", "\n        "))
 		}
 	}
 }
 
+// describeOutcome is what a report's step and error say, worded by its action: "failed at"
+// only for a failure; the step a provisional report was about to run; any other error as a
+// note, prefixed with its step when there is one.
+func describeOutcome(rep sessionReport) []string {
+	var lines []string
+	switch rep.Action {
+	case "failed":
+		return []string{fmt.Sprintf("failed at %s: %s", orDash(rep.Step), orDash(rep.Error))}
+	case "installing":
+		lines = append(lines, fmt.Sprintf("the hook was stopped mid-%s; the next Desktop session tries again", stepOr(rep.Step, "install")))
+		if rep.Error != "" {
+			lines = append(lines, "note: "+rep.Error)
+		}
+		return lines
+	}
+	if rep.Error != "" {
+		prefix := ""
+		if rep.Step != "" {
+			prefix = rep.Step + ": "
+		}
+		lines = append(lines, "note: "+prefix+rep.Error)
+	}
+	return lines
+}
+
+// describeMarker words the marker state the hook classified (docs/design.md, "The marker") the
+// way /souffleur status does. A report from before marker states has only present and valid.
 func describeMarker(rep sessionReport) string {
 	m := rep.Marker
-	switch {
-	case !m.Present:
-		return "none (the session did not start through a shim)"
-	case !m.Valid:
-		return "inherited from another process, not this session's shim"
+	state := m.State
+	if state == "" {
+		switch {
+		case !m.Present:
+			state = "none"
+		case m.Valid:
+			state = "ours"
+		default:
+			state = "inherited"
+		}
 	}
-	return fmt.Sprintf("%s/%s, build %s", m.Mode, m.Why, m.Build)
+	switch state {
+	case "none":
+		return "none (the session did not start through a shim)"
+	case "inherited":
+		return "inherited from another process, not this session's shim"
+	case "unknown-protocol":
+		v := "a marker protocol this build does not know"
+		if m.V != 0 {
+			v = fmt.Sprintf("marker protocol v=%d", m.V)
+		}
+		return "a newer shim with " + v + " runs this session; left alone, update the plugin"
+	case "newer-schema":
+		schema := ""
+		if m.Schema != 0 {
+			schema = fmt.Sprintf(" (%d)", m.Schema)
+		}
+		return "a newer shim that understands a newer config schema" + schema + " runs this session; left alone, update the plugin"
+	case "ours":
+		s := fmt.Sprintf("%s/%s, build %s", orDash(m.Mode), orDash(m.Why), orDash(m.Build))
+		if m.Build != "" && rep.Build != "" && m.Build != rep.Build {
+			s += "; the plugin is at " + rep.Build
+		}
+		if m.SameDir != nil && !*m.SameDir {
+			s += "; it reads another config directory than the hook (SOUFFLEUR_DIR reaches the shim only from the environment Desktop starts with)"
+		}
+		return s
+	}
+	return "state " + state
 }
 
 func orDash(s string) string {
@@ -375,4 +439,12 @@ func (d *doctorRun) checkBackups(present, busy map[string]bool) {
 				"deletes it, or delete %s yourself", name, path)
 		}
 	}
+}
+
+// stepOr is step, or def when the report names none (the hook always does; a hand-made report may not).
+func stepOr(step, def string) string {
+	if step == "" {
+		return def
+	}
+	return step
 }

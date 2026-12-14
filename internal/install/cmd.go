@@ -132,8 +132,8 @@ func resolveTarget(p string) (Target, error) {
 			return t, nil
 		}
 	}
-	return Target{}, fmt.Errorf("%s is not a Desktop CLI: give a .../claude-code/<version>/<hash> directory, "+
-		"its claude.app or claude.app/Contents/MacOS, or a file in %s", p, sshRoot())
+	return Target{}, fmt.Errorf("%s is not a Desktop CLI: give a %s directory, "+
+		"its claude.app or claude.app/Contents/MacOS, or a file in %s", p, filepath.Join(desktopRoot(), "<version>", "<hash>"), sshRoot())
 }
 
 func scannedRoots() []string {

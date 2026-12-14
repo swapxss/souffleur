@@ -54,9 +54,13 @@ func targetForCLI(exe string) (Target, bool) {
 	return sshTarget(exe)
 }
 
-// desktopTarget matches .../claude-code/<version>/<hash>/claude.app/Contents/MacOS/claude
-// (or claude.real). It goes by shape rather than by desktopRoot, because the hook
-// classifies whatever path the process table gives it.
+// desktopTarget matches desktopRoot()/<version>/<hash>/claude.app/Contents/MacOS/claude (or
+// claude.real). The shape alone is not enough: PruneBackups keeps a backup only while its key
+// names a version directory under desktopRoot(), so a target anywhere else would lose its
+// backup at the next Desktop session. The claude-code directory is compared with desktopRoot()
+// as a file when the spellings differ (a $HOME reached through a symlink, /var against
+// /private/var), and the target is always spelled under desktopRoot(), as Discover spells it,
+// so both spellings name the same record and lock.
 func desktopTarget(exe string) (Target, bool) {
 	base := filepath.Base(exe)
 	if base != "claude" && base != "claude"+realSuffix {
@@ -75,12 +79,18 @@ func desktopTarget(exe string) (Target, bool) {
 	if !keyPart.MatchString(version) || !keyPart.MatchString(hash) {
 		return Target{}, false
 	}
+	cc := filepath.Clean(desktopRoot())
+	if dir := filepath.Dir(versionDir); dir != cc && !sameDir(dir, cc) {
+		return Target{}, false
+	}
+	root = filepath.Join(cc, version, hash)
+	app = filepath.Join(root, "claude.app")
 	return Target{
 		Kind: KindDesktop,
 		Key:  version + "-" + hash,
 		Root: root,
 		App:  app,
-		Exe:  filepath.Join(macos, "claude"),
+		Exe:  filepath.Join(app, "Contents", "MacOS", "claude"),
 	}, true
 }
 
@@ -234,8 +244,9 @@ const (
 	// original back (Desktop, another tool, an interrupted restore); the shim is not in
 	// effect and install recovers it.
 	statePutBack
-	// stateBroken: a record or a real CLI, and a CLI that is neither original-sized nor a
-	// shim with its real CLI beside it. Desktop cannot start it; uninstall restores it.
+	// stateBroken: a shim-sized CLI without the real CLI beside it, with or without a record;
+	// or a record or a real CLI with no CLI at all. Desktop cannot start it (a shim without its
+	// real CLI exits 127); install refuses it at check, uninstall restores it from the backup.
 	stateBroken
 )
 
@@ -269,6 +280,11 @@ func (t Target) inspect() found {
 		f.cli = "missing"
 	}
 	switch {
+	case f.cli == "shim" && !f.real:
+		// Checked before "clean": without a record this is still no CLI Desktop can start, and
+		// reading it as clean would make uninstall say "nothing installed" and status and doctor
+		// call it fine.
+		f.state = stateBroken
 	case !f.hasRec && !f.real:
 		f.state = stateClean
 	case f.cli == "original":
@@ -303,8 +319,10 @@ func brokenError(t Target, f found) error {
 		what = fmt.Sprintf("%s is missing although %s is there", exe, real)
 	case f.cli == "missing":
 		what = fmt.Sprintf("%s and %s are both missing", exe, real)
-	default:
+	case f.hasRec:
 		what = fmt.Sprintf("%s is missing although %s says the shim is installed", real, filepath.Base(t.recordPath()))
+	default:
+		what = fmt.Sprintf("%s is missing beside a %s too small to be the CLI (a shim without its real CLI)", real, exe)
 	}
 	return fmt.Errorf("%s (%s): Desktop cannot start this CLI; run souffleur uninstall", what, filepath.Dir(t.Exe))
 }
