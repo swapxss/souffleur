@@ -25,8 +25,18 @@ type Marker struct {
 	Why    string // "ok", "off", "no-config", "schema", "not-stream", "spawn-failed"
 	Pid    int
 	Schema int
+	Dir    string // first 12 hex digits of the sha256 of the shim's config directory
 	Raw    string
 }
+
+// States a reader classifies a marker into (docs/design.md, "The marker").
+const (
+	StateNone            = "none"
+	StateInherited       = "inherited"
+	StateUnknownProtocol = "unknown-protocol"
+	StateNewerSchema     = "newer-schema"
+	StateOurs            = "ours"
+)
 
 // String formats m as key=value pairs joined by ";". Values are cut so the whole stays
 // within MaxLen; characters other than printable ASCII, ";" and "=" become "_".
@@ -48,7 +58,8 @@ func (m Marker) String() string {
 		";mode=" + clean(m.Mode) +
 		";why=" + clean(m.Why) +
 		";pid=" + strconv.Itoa(m.Pid) +
-		";schema=" + strconv.Itoa(m.Schema)
+		";schema=" + strconv.Itoa(m.Schema) +
+		";dir=" + clean(m.Dir)
 }
 
 // Parse reads a value. ok is false for an empty string, one longer than MaxLen, or one
@@ -79,13 +90,34 @@ func Parse(s string) (m Marker, ok bool) {
 			m.Pid, _ = strconv.Atoi(v)
 		case "schema":
 			m.Schema, _ = strconv.Atoi(v)
+		case "dir":
+			m.Dir = v
 		}
 	}
 	return m, hasV
 }
 
-// ValidFor reports whether m was set by a shim that exec'd the CLI process cliPid
-// (same pid) or spawned it (the CLI's parent). An inherited marker fails this check.
-func (m Marker) ValidFor(cliPid, cliPPid int) bool {
-	return m.Pid > 0 && (m.Pid == cliPid || m.Pid == cliPPid)
+// ValidFor reports whether m was set by the shim that exec'd the CLI process cliPid.
+// The shim always execs the real CLI, so its pid is the CLI's; an inherited marker
+// carries another process's pid and fails this check.
+func (m Marker) ValidFor(cliPid int) bool {
+	return m.Pid > 0 && m.Pid == cliPid
+}
+
+// State classifies a raw marker value for the CLI process cliPid, given the highest
+// config schema the reader understands.
+func State(raw string, cliPid, schema int) (Marker, string) {
+	if raw == "" {
+		return Marker{}, StateNone
+	}
+	m, ok := Parse(raw)
+	switch {
+	case !ok || !m.ValidFor(cliPid):
+		return m, StateInherited
+	case m.V != Version:
+		return m, StateUnknownProtocol
+	case m.Schema > schema:
+		return m, StateNewerSchema
+	}
+	return m, StateOurs
 }
