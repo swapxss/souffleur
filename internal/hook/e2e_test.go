@@ -322,11 +322,15 @@ func TestE2EDesktopMarker(t *testing.T) {
 			if !ok {
 				t.Fatal("no report")
 			}
+			// Every marker here carries the hook's own dir; without a marker there is no sameDir.
+			sameDir := r.Marker.SameDir != nil && *r.Marker.SameDir
 			if r.Marker.Present != tt.present || r.Marker.Valid != tt.wantValid || r.Marker.State != tt.state ||
-				r.Marker.SameDir != tt.present || !samePath(r.CLI, cli) {
+				sameDir != tt.present || (r.Marker.SameDir == nil) != !tt.present || !samePath(r.CLI, cli) {
 				t.Fatalf("marker %+v cli %q; want present %v valid %v state %s cli %s", r.Marker, r.CLI, tt.present, tt.wantValid, tt.state, cli)
 			}
-			// Classification belongs to the install package; expect whatever it says.
+			// Classification belongs to the install package; expect whatever it says with the
+			// child's HOME, under which Desktop's directory lies.
+			t.Setenv("HOME", e.home)
 			wantSurface, wantAction := SurfaceOther, ActionNone
 			if tgt, ok := install.TargetForCLI(cli); ok {
 				wantSurface = tgt.Kind
@@ -422,6 +426,7 @@ func TestE2EInstallRefusesSmallCLI(t *testing.T) {
 	e := newE2E(t)
 	cli := filepath.Join(e.home, "Library", "Application Support", "Claude", "claude-code",
 		"2.1.345", "e2e7c90ab5e3", "claude.app", "Contents", "MacOS", "claude")
+	t.Setenv("HOME", e.home) // Desktop's directory is under the child's HOME
 	if _, ok := install.TargetForCLI(cli); !ok {
 		t.Skip("install.TargetForCLI is still a stub")
 	}

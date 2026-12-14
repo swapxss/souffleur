@@ -6,7 +6,8 @@ import (
 )
 
 // compareBuilds orders two builds ("0.1.0+3c91ecc") by the semantic version before the
-// '+'; the commit after it carries no order. A build whose version does not parse (a
+// '+'; the commit after it carries no order, so two builds of one version compare equal and
+// the hook replaces neither with the other (upgrade). A build whose version does not parse (a
 // development build reads "dev") sorts below every one that does, so the hook can never
 // take one for newer than a release and refuse to touch it, and a release always replaces
 // it. Two unparsable versions compare equal.

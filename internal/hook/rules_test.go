@@ -149,14 +149,28 @@ func TestNewerShimLeftAlone(t *testing.T) {
 			t.Fatalf("action %q error %q calls %q; want none with the newer build named, no calls", r.Action, r.Error, w.calls)
 		}
 	})
+	// final nit 8: two builds of one version from different commits compare equal, so with
+	// consent the hook upgraded between them, and two plugin copies replaced each other's shim
+	// at every session. Only a strictly newer version is installed automatically.
 	t.Run("same version, another commit", func(t *testing.T) {
 		w, key := desktopWorld(t)
 		other := strings.SplitN(testBuild, "+", 2)[0] + "+0000000"
 		w.recorded(key, other)
 		w.desktopCLI()
 		w.setMarker(400, other)
-		if r := w.runHook(); r.Action != ActionUpgraded {
-			t.Fatalf("action %q (error %q); a build of the same version is not newer", r.Action, r.Error)
+		r := w.runHook()
+		if r.Action != ActionNone || len(w.calls) != 0 || !strings.Contains(r.Error, other) ||
+			!strings.Contains(r.Error, "`souffleur install` replaces it by hand") {
+			t.Fatalf("action %q error %q calls %q; want none, an error saying souffleur install replaces it, no calls", r.Action, r.Error, w.calls)
+		}
+	})
+	t.Run("an older version is still upgraded", func(t *testing.T) {
+		w, key := desktopWorld(t)
+		w.recorded(key, oldBuild)
+		w.desktopCLI()
+		w.setMarker(400, oldBuild)
+		if r := w.runHook(); r.Action != ActionUpgraded || r.Error != "" {
+			t.Fatalf("action %q error %q; want upgraded", r.Action, r.Error)
 		}
 	})
 }
@@ -307,22 +321,39 @@ func TestConfigDirMismatch(t *testing.T) {
 	tests := []struct {
 		name      string
 		dir       func() string
-		wantSame  bool
+		wantSame  string // "true", "false", or "absent"
 		wantError bool
 	}{
-		{"same directory", config.DirHash, true, false},
-		{"another directory", func() string { return "0123456789ab" }, false, true},
-		{"marker from a shim without the key", func() string { return "" }, false, false},
+		{"same directory", config.DirHash, "true", false},
+		{"another directory", func() string { return "0123456789ab" }, "false", true},
+		// final#3: nothing can be told from a marker without dir, so sameDir stays out of the
+		// report; the hook used to write false, which readers took for "another directory".
+		{"marker from a shim without the key", func() string { return "" }, "absent", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			w, key := desktopWorld(t)
 			w.recorded(key, testBuild)
 			w.desktopCLI()
-			w.t.Setenv(marker.Env, marker.Marker{V: 1, Build: testBuild, Mode: "rewrite", Why: "ok", Pid: 400, Schema: 1, Dir: tt.dir()}.String())
+			raw := marker.Marker{V: 1, Build: testBuild, Mode: "rewrite", Why: "ok", Pid: 400, Schema: 1, Dir: tt.dir()}.String()
+			if tt.dir() == "" {
+				raw = strings.TrimSuffix(raw, ";dir=") // as a shim from before the key writes it
+			}
+			w.t.Setenv(marker.Env, raw)
 			r := w.runHook()
-			if r.Action != ActionNone || r.Marker.SameDir != tt.wantSame || (r.Error != "") != tt.wantError {
-				t.Fatalf("action %q sameDir %v error %q; want none, sameDir %v, error %v", r.Action, r.Marker.SameDir, r.Error, tt.wantSame, tt.wantError)
+			same := "absent"
+			if r.Marker.SameDir != nil {
+				same = fmt.Sprint(*r.Marker.SameDir)
+			}
+			if r.Action != ActionNone || same != tt.wantSame || (r.Error != "") != tt.wantError {
+				t.Fatalf("action %q sameDir %s error %q; want none, sameDir %s, error %v", r.Action, same, r.Error, tt.wantSame, tt.wantError)
+			}
+			b, err := os.ReadFile(filepath.Join(w.dir, "state", "sessions", session+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if has := strings.Contains(string(b), `"sameDir"`); has != (tt.wantSame != "absent") {
+				t.Errorf("the written report has sameDir: %v, want %v\n%s", has, tt.wantSame != "absent", b)
 			}
 			if tt.wantError && !strings.Contains(r.Error, config.Dir()) {
 				t.Errorf("error %q does not name the hook's directory", r.Error)

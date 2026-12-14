@@ -47,17 +47,21 @@ type Report struct {
 
 // MarkerReport is what the hook saw of SOUFFLEUR_SHIM. State is one of the marker
 // package's states; it stays empty when the hook failed before it found the CLI, since a
-// marker's state depends on that CLI's pid. SameDir says whether the marker's dir hash is
-// that of the hook's own config directory.
+// marker's state depends on that CLI's pid. V, Schema, Pid, Build, Mode and Why are the
+// marker's own values (zero when it had none). SameDir says whether the marker's dir hash is
+// that of the hook's own config directory; it is left out (null to a reader) when the marker
+// has no dir, as from a shim older than the key, since nothing can be told from that.
 type MarkerReport struct {
 	Present bool   `json:"present"`
 	State   string `json:"state"`
 	Valid   bool   `json:"valid"`
+	V       int    `json:"v"`
+	Schema  int    `json:"schema"`
 	Pid     int    `json:"pid"`
 	Build   string `json:"build"`
 	Mode    string `json:"mode"`
 	Why     string `json:"why"`
-	SameDir bool   `json:"sameDir"`
+	SameDir *bool  `json:"sameDir,omitempty"`
 }
 
 // note adds a fact to the report's error without hiding what the decision says there.
@@ -162,10 +166,10 @@ func writeReport(id string, r *Report) error {
 	return writeAtomic(config.Path("state", "sessions"), id+".json", b.Bytes())
 }
 
-// pruneSessions keeps the newest keepReports session reports and compose records. The
-// mod keeps one compose record per session too, and cannot delete files on Claude Code
-// before 2.1.345, so the hook prunes both. The current session's files are never
-// candidates, however old: the mod still reads and rewrites them.
+// pruneSessions keeps keepReports session reports and keepReports compose records: the
+// current session's, however old (the mod still reads and rewrites them), and the newest
+// keepReports-1 others. The mod prunes its records to the same count, and cannot delete files
+// on Claude Code before 2.1.345, so the hook prunes both.
 func pruneSessions(id string) {
 	name := id + ".json"
 	_ = prune(config.Path("state", "sessions"), name, keepReports)
@@ -199,7 +203,8 @@ func writeAtomic(dir, name string, data []byte) error {
 	return nil
 }
 
-// prune keeps the newest keep reports in dir by modification time, never removing keepName.
+// prune leaves keep reports in dir counting keepName, which it never removes: the newest
+// keep-1 others by modification time stay.
 func prune(dir, keepName string, keep int) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

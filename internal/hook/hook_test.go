@@ -109,7 +109,8 @@ var desktopShape = regexp.MustCompile(`/claude-code/([^/]+)/([^/]+)/claude\.app/
 // classify mirrors design.md "The hook" step 6, so these tests do not depend on the
 // install package's implementation. TestRealClassifier checks the two agree.
 func (w *world) classify(exe string) (install.Target, bool) {
-	if m := desktopShape.FindStringSubmatch(exe); m != nil {
+	cc := filepath.Join(w.home, "Library", "Application Support", "Claude", "claude-code") + "/"
+	if m := desktopShape.FindStringSubmatch(exe); m != nil && strings.HasPrefix(exe, cc) {
 		app := exe[:strings.LastIndex(exe, "/Contents/MacOS/")]
 		root := filepath.Dir(app)
 		t := install.Target{Kind: install.KindDesktop, Key: m[1] + "-" + m[2], Root: root, App: app,
@@ -456,16 +457,88 @@ func TestReportFields(t *testing.T) {
 	if got := keys(raw); !sameSet(got, wantTop) {
 		t.Errorf("report keys %q, want %q", got, wantTop)
 	}
-	if got := keys(raw["marker"].(map[string]any)); !sameSet(got, []string{"present", "state", "valid", "pid", "build", "mode", "why", "sameDir"}) {
+	if got := keys(raw["marker"].(map[string]any)); !sameSet(got, []string{"present", "state", "valid", "v", "schema", "pid", "build", "mode", "why", "sameDir"}) {
 		t.Errorf("marker keys %q", got)
 	}
 	r, _ := w.report(session)
 	if _, err := time.Parse(time.RFC3339, r.At); err != nil || !strings.HasSuffix(r.At, "Z") {
 		t.Errorf("at %q is not RFC 3339 UTC", r.At)
 	}
-	want := MarkerReport{Present: true, State: marker.StateOurs, Valid: true, Pid: 400, Build: testBuild, Mode: "rewrite", Why: "ok", SameDir: true}
-	if r.V != 1 || r.Build != testBuild || r.Source != "startup" || r.Marker != want || r.Action != ActionNone || r.MS < 0 {
-		t.Errorf("report %+v", r)
+	want := MarkerReport{Present: true, State: marker.StateOurs, Valid: true, V: 1, Schema: 1, Pid: 400, Build: testBuild, Mode: "rewrite", Why: "ok", SameDir: r.Marker.SameDir}
+	if r.V != 1 || r.Build != testBuild || r.Source != "startup" || r.Marker != want || r.Marker.SameDir == nil || !*r.Marker.SameDir ||
+		r.Action != ActionNone || r.MS < 0 {
+		t.Errorf("report %+v (marker %+v)", r, r.Marker)
+	}
+}
+
+// fixtureObjects reads the strict-JSON objects plugin/hooks/testdata/hook-report.ts exports,
+// by name: `export const NAME = {` up to a line holding only `}`.
+func fixtureObjects(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "plugin", "hooks", "testdata", "hook-report.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := map[string]map[string]any{}
+	for _, m := range regexp.MustCompile(`(?ms)^export const (\w+) = (\{.*?^\})$`).FindAllSubmatch(b, -1) {
+		var v map[string]any
+		if err := json.Unmarshal(m[2], &v); err != nil {
+			t.Fatalf("%s in hook-report.ts is not strict JSON: %v", m[1], err)
+		}
+		objs[string(m[1])] = v
+	}
+	return objs
+}
+
+// final#8: the mod's tests fed it reports the hook never wrote (a marker without v and
+// schema, which the mod reads, and sameDir on a marker without dir). They now build every
+// report from plugin/hooks/testdata/hook-report.ts, and this runs the hook and requires what
+// it writes to be that fixture: the same keys, types and values, at, ms and cli aside.
+func TestReportFixture(t *testing.T) {
+	fx := fixtureObjects(t)
+	want, none := fx["HOOK_REPORT"], fx["HOOK_MARKER_NONE"]
+	if want == nil || none == nil {
+		t.Fatalf("hook-report.ts lacks HOOK_REPORT or HOOK_MARKER_NONE: %v", fx)
+	}
+	written := func(w *world) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(w.dir, "state", "sessions", session+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"at", "ms", "cli"} {
+			if _, ok := got[k]; !ok {
+				t.Errorf("the report has no %s", k)
+			}
+			got[k] = want[k]
+		}
+		return got
+	}
+
+	w := newWorld(t)
+	build.Version = want["build"].(string)
+	pid := int(want["marker"].(map[string]any)["pid"].(float64))
+	key := want["key"].(string)
+	w.recorded(key, build.Version)
+	w.procs(pid,
+		proc.Proc{Pid: pid, PPid: 380, Exe: w.macOS("2.1.345", "e2e7c90ab5e3") + "/claude.real"},
+		proc.Proc{Pid: 380, PPid: 1, Exe: "/Applications/Claude.app/Contents/MacOS/Claude"})
+	w.setMarker(pid, build.Version)
+	w.runHook()
+	if got := written(w); !reflect.DeepEqual(got, want) {
+		gb, _ := json.MarshalIndent(got, "", "  ")
+		t.Errorf("the hook wrote\n%s\nhook-report.ts says\n%v", gb, want)
+	}
+
+	w2, _ := desktopWorld(t)
+	os.Remove(filepath.Join(w2.dir, "consent"))
+	w2.runHook()
+	if got := written(w2)["marker"]; !reflect.DeepEqual(got, none) {
+		t.Errorf("without a marker the hook wrote %v; hook-report.ts says %v", got, none)
 	}
 }
 
@@ -941,6 +1014,10 @@ func TestRealClassifier(t *testing.T) {
 		"/usr/local/bin/claude",
 		"/opt/test/.vscode/extensions/anthropic.claude-code-2.1.345-darwin-arm64/resources/native-binary/claude",
 		"/opt/test/claude.app/Contents/MacOS/claude",
+		// Desktop's shape outside Desktop's own directory is not Desktop (final#5).
+		"/opt/test/claude-code/2.1.345/e2e7c90ab5e3/claude.app/Contents/MacOS/claude.real",
+		filepath.Join(w.home, "Library", "Application Support", "Claude-beta", "claude-code", "2.1.345", "e2e7c90ab5e3",
+			"claude.app", "Contents", "MacOS", "claude"),
 	} {
 		real, realOK := install.TargetForCLI(exe)
 		fake, fakeOK := w.classify(exe)

@@ -235,15 +235,21 @@ func decideDesktop(r *Report, t install.Target, m marker.Marker) {
 	freshInstall(r, t, adopted)
 }
 
-// upgrade is step 8.6: our shim of another build is installed and runs this session.
+// upgrade is step 8.6: our shim of another build is installed and runs this session. Only a
+// strictly newer version is installed automatically.
 func upgrade(r *Report, t install.Target, rec install.Record) {
-	switch {
+	switch c := compareBuilds(rec.Build, build.Version); {
 	case rec.Build == build.Version:
 		// The shim on disk is already ours; this CLI started before it was upgraded.
-	case compareBuilds(rec.Build, build.Version) > 0:
+	case c > 0:
 		// A newer shim is never replaced by an older hook, whatever consent says: a
 		// session can meet an older plugin build after a rollback or with a stale cache.
 		r.Error = fmt.Sprintf("installed build %s is newer than this build %s; the hook leaves it alone (update the plugin)", rec.Build, build.Version)
+	case c == 0:
+		// The same version from another commit carries no order: two plugin copies (a
+		// development checkout and the release, say) would replace each other's shim at every
+		// session.
+		r.Error = fmt.Sprintf("installed build %s has the same version as this build %s, from another commit; the hook does not replace it, `souffleur install` replaces it by hand", rec.Build, build.Version)
 	case !config.Exists("consent"):
 		r.Error = fmt.Sprintf("installed build %s, not upgraded: Desktop is not opted in", rec.Build)
 	default:
@@ -364,11 +370,16 @@ func (r *Report) readMarker(cli proc.Proc) marker.Marker {
 	if raw == "" {
 		return m
 	}
+	r.Marker.V, r.Marker.Schema = m.V, m.Schema
 	r.Marker.Pid, r.Marker.Build, r.Marker.Mode, r.Marker.Why = m.Pid, m.Build, m.Mode, m.Why
-	r.Marker.SameDir = m.Dir == config.DirHash()
 	// Step 7. A marker without a dir comes from a shim older than the key; nothing can be
-	// told from it, so it gets no warning.
-	if state == marker.StateOurs && m.Dir != "" && !r.Marker.SameDir {
+	// told from it, so sameDir stays out of the report and there is no warning.
+	if m.Dir == "" {
+		return m
+	}
+	same := m.Dir == config.DirHash()
+	r.Marker.SameDir = &same
+	if state == marker.StateOurs && !same {
 		r.note(fmt.Sprintf("the shim reads another config directory than this hook (%s): SOUFFLEUR_DIR differs between Desktop's environment and Claude Code's; set it where Desktop is started (launchctl setenv) or nowhere", config.Dir()))
 	}
 	return m
