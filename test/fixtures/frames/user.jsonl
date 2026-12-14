@@ -1,0 +1,1 @@
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a user line that mentions \"initialize\", appendSystemPrompt and mcp_set_servers in passing"}]},"session_id":"00000000-0000-4000-8000-000000000001"}

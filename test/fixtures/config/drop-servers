@@ -1,0 +1,3 @@
+# servers to hide from the CLI
+computer-use
+  browser helper   # case and spaces do not matter

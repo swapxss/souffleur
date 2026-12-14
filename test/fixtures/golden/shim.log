@@ -1,0 +1,10 @@
+env CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT=1 added
+initialize.appendSystemPrompt 338ch sha=01543c96846d replaced -> 303ch sha=4ccf99187cd0 carried ["## The user forked this session from another session"]
+initialize.appendSubagentSystemPrompt set 33ch sha=defdbbdc81f6
+initialize.sdkMcpServers dropped ["computer-use", "Browser Helper"]
+initialize.sdkMcpServerConfigs dropped ["Browser Helper", "computer-use"]
+initialize.sdkMcpServerManifests dropped ["Browser Helper", "computer-use"]
+claim_session.append_system_prompt 201ch sha=771f05fa175b replaced -> 206ch sha=a02c0769931a carried ["## You are a session started from another session"]
+claim_session.sdk_mcp_servers dropped ["computer-use"]
+mcp_set_servers.servers dropped ["Browser Helper", "computer-use"]
+exit 0
