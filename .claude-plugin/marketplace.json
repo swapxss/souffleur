@@ -1,11 +1,11 @@
 {
   "name": "souffleur",
   "owner": { "name": "swapxss" },
-  "description": "souffleur: your own system prompt for Claude Code in the terminal, VS Code and the Desktop app.",
+  "description": "souffleur: your own system prompt for Claude Code in the terminal, VS Code and the Desktop app, on macOS and Linux.",
   "plugins": [
     {
       "name": "souffleur",
-      "description": "Replaces the main body of Claude Code's system prompt with your own text in the terminal, background sessions, VS Code and the Desktop app.",
+      "description": "Replaces the main body of Claude Code's system prompt with your own text in the terminal, background sessions, VS Code and the Desktop app, on macOS and Linux (not Windows: the SessionStart hook needs a POSIX sh).",
       "version": "0.1.0",
       "author": { "name": "swapxss" },
       "license": "MIT",

@@ -10,79 +10,217 @@ import type { EngineInterface, FsEntry, PromptComposeInput, PromptComposeSection
 type Api = EngineInterface
 type Section = PromptComposeSection
 
-// What the engine composed that stays when the body is swapped: memory holds the person's
-// memory rules and index, env_info_simple the working directory, date and model. Sections other
-// plugins added (ids with a colon) stay too: they are someone's deliberate addition.
-const KEEP = new Set(['memory', 'env_info_simple'])
+// ---- Section ids ------------------------------------------------------------------------------
+
+// The engine's own section names, read from the section builder of Claude Code 2.1.332 (the
+// ids it composes next to "bg-session") and checked against the prompt.compose types of
+// 2.1.345, where every one of them is still present. Two more sections there take their id
+// from a list (an advisor pairing, a channel) that is empty in 2.1.332, so they are not here.
+// The list only decides who owns an id with a ':' in it (the engine may suffix its own ids,
+// plugins name theirs '<plugin>:<name>'); an id without ':' is always the engine's. Keep it in
+// step with the docs.
+export const ENGINE_IDS: ReadonlySet<string> = new Set([
+  'bare',
+  'lean_body',
+  'intro',
+  'system',
+  'doing_tasks',
+  'actions',
+  'tools',
+  'tone',
+  'memory_static',
+  'communication',
+  'pronouns',
+  'action_caution',
+  'user_privacy',
+  'task_continuity',
+  'fable_identity',
+  'llm_rnd_capabilities',
+  'tool_param_json',
+  'session_guidance',
+  'memory',
+  'env_info_static',
+  'env_info_simple',
+  'bg-session',
+  'context_management',
+  'brief',
+  'focus_mode',
+  'act_dont_rederive',
+  'delivering_work_max',
+  'overcorrection',
+  'subagent_steer_delegation',
+  'opus5_reduced_delegation',
+  'original_games',
+  'heron_brook',
+  'brook_heron',
+  'finishing_work',
+  'notes_and_feedback',
+  'willow_tern',
+  'autonomy_append',
+  'endconv_deferred_hint',
+  'total_tokens',
+  'repl_working',
+])
+
+// The engine's main body, which prompt.md replaces: the short prompt's one section, or the six
+// that open the full prompt. Everything else the engine composes is session mechanics (memory,
+// environment, background jobs, focus view, the message tool...) and stays.
+const BODY_IDS: ReadonlySet<string> = new Set(['lean_body', 'intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone'])
+
 const BODY_ID = 'souffleur:body'
-// Older Desktop and VS Code builds compose with empty surfaces; these entrypoints vouch for them.
-const APP_ENTRYPOINTS = new Set(['claude-desktop', 'claude-vscode'])
-// A session id becomes a file name; anything outside this set is never used as one (the hook
-// applies the same rule to its reports).
-const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
-const KEEP_RECORDS = 200
-const LOG_LINES = 5
 
-// ---- Which sessions, and what the prompt becomes --------------------------------------------
+// The part of an id before its first ':'.
+const baseOf = (id: string): string => {
+  const i = id.indexOf(':')
+  return i < 0 ? id : id.slice(0, i)
+}
 
-export type Kind = 'swap' | 'teammate' | 'headless'
+export const isEngineId = (id: string): boolean => !id.includes(':') || ENGINE_IDS.has(baseOf(id))
 
-export const sessionKind = (e: Pick<PromptComposeInput, 'surfaces' | 'traits'>, entrypoint: string): Kind => {
-  // A teammate's job comes from the prompt its lead spawned it with.
+// drop-sections: one engine id per line, '#' starts a comment. A plain name drops that
+// section whatever suffix the engine gives it; a name with a suffix drops only that id.
+export const parseDropList = (text: string): string[] =>
+  text
+    .split('\n')
+    .map(line => line.replace(/#.*/, '').trim())
+    .filter(line => line !== '')
+
+const isDropped = (id: string, drop: readonly string[]): boolean =>
+  isEngineId(id) && (BODY_IDS.has(baseOf(id)) || drop.some(d => d === id || (!d.includes(':') && d === baseOf(id))))
+
+export type Swap = { sections: Section[]; dropped: string[]; pluginSections: string[] }
+
+// The ids another plugin added: kept whatever souffleur does, and listed by /souffleur status.
+export const pluginSectionsOf = (ids: readonly string[]): string[] => ids.filter(id => id !== BODY_ID && !isEngineId(id))
+
+export const swapBody = (engine: readonly Section[], body: string, drop: readonly string[] = []): Swap => {
+  const kept: Section[] = []
+  const dropped: string[] = []
+  for (const s of engine) {
+    // An earlier souffleur:body (another pass through this chain) is replaced, never doubled.
+    if (s.id === BODY_ID) continue
+    if (isDropped(s.id, drop)) dropped.push(s.id)
+    else kept.push(s)
+  }
+  // The person's text differs from everyone else's, so it sits after the cache boundary, ahead
+  // of every other session section, where the body it replaces opened the prompt.
+  const mine: Section = { id: BODY_ID, text: body, scope: 'session' }
+  // Every shared section must come before every session one, or the engine skips this hook.
+  const sections = [...kept.filter(s => s.scope === 'shared'), mine, ...kept.filter(s => s.scope !== 'shared')]
+  return { sections, dropped, pluginSections: pluginSectionsOf(engine.map(s => s.id)) }
+}
+
+export type Layout = 'lean' | 'full' | 'unknown'
+
+export const layoutOf = (ids: readonly string[]): Layout => (ids.includes('lean_body') ? 'lean' : ids.includes('intro') ? 'full' : 'unknown')
+
+// ---- Which sessions -----------------------------------------------------------------------
+
+export type Kind = 'swap' | 'teammate' | 'headless' | 'no-report'
+
+// reportSurface is the surface this session's hook report gives ('desktop', 'ssh', 'other'),
+// or '' when there is no readable report; it is only consulted for the Desktop fallback.
+export const sessionKind = (e: Pick<PromptComposeInput, 'surfaces' | 'traits'>, entrypoint: string, reportSurface = ''): Kind => {
+  // An in-process teammate's job comes from the prompt its lead spawned it with.
   if (e.traits.includes('teammate')) return 'teammate'
   // Terminal, background sessions, VS Code, and Desktop from 2.1.345 on report where they draw.
   if (e.surfaces.length > 0) return 'swap'
-  // `-p` and the Agent SDK carry `print` and bring their own system prompt. So does a `claude -p`
-  // started from a Desktop session's Bash tool, which inherits the Desktop entrypoint.
-  if (APP_ENTRYPOINTS.has(entrypoint) && !e.traits.includes('print')) return 'swap'
-  return 'headless'
+  // Older Desktop builds compose with empty surfaces and, like VS Code, `-p` and the SDK, carry
+  // the `print` trait (the CLI's stdout is a pipe), so neither surfaces nor traits tell them
+  // from a `claude -p` started in a Desktop session's Bash tool, which inherits the entrypoint.
+  // The hook tells them apart by the CLI's executable path.
+  if (entrypoint !== 'claude-desktop') return 'headless'
+  if (reportSurface === 'desktop' || reportSurface === 'ssh') return 'swap'
+  return reportSurface === 'other' ? 'headless' : 'no-report'
 }
 
-export type Layout = 'lean' | 'full' | 'bare' | 'unknown'
+export type Why = 'ok' | 'off' | 'no-config-dir' | 'teammate' | 'headless' | 'no-report' | 'no-prompt' | 'blank-prompt' | 'unreadable-prompt'
 
-export const layoutOf = (ids: readonly string[]): Layout =>
-  ids.includes('lean_body') ? 'lean' : ids.includes('intro') ? 'full' : ids.includes('bare') ? 'bare' : 'unknown'
+type Decision = { why: Why; body?: string; drop?: string[]; error?: string }
 
-export const swapBody = (engine: readonly Section[], body: string): Section[] => {
-  const kept = engine.filter(s => s.id !== BODY_ID && (KEEP.has(s.id) || s.id.includes(':')))
-  // The person's text differs from everyone else's, so it sits after the cache boundary.
-  const mine: Section = { id: BODY_ID, text: body, scope: 'session' }
-  // Every shared section must come before every session one, or the engine skips this hook.
-  return [...kept.filter(s => s.scope === 'shared'), mine, ...kept.filter(s => s.scope !== 'shared')]
-}
-
-export type Why = 'ok' | 'off' | 'no-config-dir' | 'teammate' | 'headless' | 'no-prompt' | 'blank-prompt' | 'unreadable-prompt'
-
-type Decision = { why: Why; body?: string; error?: string }
-
-async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: string): Promise<Decision> {
+async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: string, id: string): Promise<Decision> {
   if (dir === '') return { why: 'no-config-dir' }
   if (await exists($, `${dir}/off`)) return { why: 'off' }
-  const kind = sessionKind(e, entrypoint)
+  // The report is read only where sessionKind looks at it.
+  const surface = e.surfaces.length === 0 && entrypoint === 'claude-desktop' ? await reportSurface($, dir, id) : ''
+  const kind = sessionKind(e, entrypoint, surface)
   if (kind !== 'swap') return { why: kind }
   const prompt = await readFile($, `${dir}/prompt.md`)
   if (prompt.state === 'missing') return { why: 'no-prompt' }
   if (prompt.state === 'unreadable') return { why: 'unreadable-prompt', error: prompt.error }
   if (prompt.text.trim() === '') return { why: 'blank-prompt' }
-  return { why: 'ok', body: prompt.text }
+  const drop = await readFile($, `${dir}/drop-sections`)
+  return { why: 'ok', body: prompt.text, drop: drop.state === 'ok' ? parseDropList(drop.text) : [] }
+}
+
+// Whether this CLI is the Desktop app's, from this session's hook report. The answer belongs to
+// the process (its executable never changes), so once a report gives it, it holds for every
+// later session id in this process, including after that report is pruned.
+let desktopCli: boolean | undefined
+
+async function reportSurface($: Api, dir: string, id: string): Promise<string> {
+  if (desktopCli !== undefined) return desktopCli ? 'desktop' : 'other'
+  if (id === '') return ''
+  const report = await readJson($, `${dir}/state/sessions/${id}.json`)
+  if (report.state !== 'ok') return ''
+  const surface = str(report.value.surface)
+  if (surface === 'desktop' || surface === 'ssh') desktopCli = true
+  else if (surface === 'other') desktopCli = false
+  return surface
 }
 
 // ---- Host access that never throws --------------------------------------------------------
 
-const trimSlash = (p: string): string => p.replace(/(.)\/+$/, '$1')
+// A session id becomes a file name; anything outside this set is never used as one (the hook
+// applies the same rule to its reports).
+const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
+const KEEP_RECORDS = 200
+const LOG_LINES = 5
+// The largest config file read, as in the Go reader; the engine refuses larger reads anyway.
+const MAX_FILE = 4 << 20
+// How much of the end of the shim log status reads.
+const LOG_TAIL = 64 << 10
 
 const message = (err: unknown): string => {
   const text = (err instanceof Error ? err.message : String(err)).trim().replace(/\s+/g, ' ')
   return text.length > 300 ? `${text.slice(0, 300)}...` : text
 }
 
-// $SOUFFLEUR_DIR when set and not empty, else $HOME/.claude/souffleur; '' when neither is known.
+// Go's path.Clean for slash-separated paths, so the mod names the directory exactly as the
+// hook and the shim do.
+export const cleanPath = (p: string): string => {
+  if (p === '') return '.'
+  const rooted = p.startsWith('/')
+  const out: string[] = []
+  for (const part of p.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop()
+      else if (!rooted) out.push('..')
+      continue
+    }
+    out.push(part)
+  }
+  const s = (rooted ? '/' : '') + out.join('/')
+  return s === '' ? '.' : s
+}
+
+// internal/config.Dir: $SOUFFLEUR_DIR when it is absolute (a leading ~/ expanded against
+// HOME), else $HOME/.claude/souffleur. A relative value is ignored, since every process would
+// resolve it against its own working directory. The mod cannot reach the account database the
+// Go side falls back on, so with no HOME there is no directory: ''.
+export const resolveConfigDir = (souffleurDir: string, home: string): string => {
+  let d = souffleurDir
+  if (d.startsWith('~/') && home !== '') d = `${home}/${d.slice(2)}`
+  if (d.startsWith('/')) return cleanPath(d)
+  return home === '' ? '' : cleanPath(`${home}/.claude/souffleur`)
+}
+
 async function configDir($: Api): Promise<string> {
   try {
-    const dir = await $.env.get('SOUFFLEUR_DIR')
-    if (dir) return trimSlash(dir)
-    const home = await $.env.get('HOME')
-    return home ? `${home.replace(/\/+$/, '')}/.claude/souffleur` : ''
+    const dir = (await $.env.get('SOUFFLEUR_DIR')) ?? ''
+    const home = (await $.env.get('HOME')) ?? ''
+    return resolveConfigDir(dir, home)
   } catch {
     return ''
   }
@@ -114,6 +252,14 @@ async function turnCount($: Api): Promise<number> {
   }
 }
 
+async function now($: Api): Promise<number> {
+  try {
+    return await $.clock.now()
+  } catch {
+    return 0
+  }
+}
+
 async function exists($: Api, path: string): Promise<boolean> {
   try {
     return await $.fs.exists(path)
@@ -124,9 +270,20 @@ async function exists($: Api, path: string): Promise<boolean> {
 
 export type FileRead = { state: 'ok'; text: string } | { state: 'missing' } | { state: 'unreadable'; error: string }
 
-async function readFile($: Api, path: string): Promise<FileRead> {
+// Every config file is read the way the Go side reads one (design.md, "Config directory"): a
+// regular file of at most 4 MiB, a leading UTF-8 BOM dropped. The read asks for a byte range,
+// which the engine serves only from a regular file and refuses at once for a FIFO or a device,
+// so a FIFO left where prompt.md belongs can never hang a request. With tail, only that many
+// bytes from the end are read, and the line they cut into is dropped.
+async function readFile($: Api, path: string, tail = 0): Promise<FileRead> {
   try {
-    return { state: 'ok', text: await $.fs.read(path) }
+    const st = await $.fs.stat(path)
+    if (st.kind !== 'file') return { state: 'unreadable', error: 'not a regular file' }
+    const offset = tail > 0 ? Math.max(0, st.size - tail) : 0
+    if (st.size - offset > MAX_FILE) return { state: 'unreadable', error: 'larger than 4 MiB' }
+    let text = await $.fs.read(path, { offset, length: MAX_FILE })
+    if (offset > 0) text = text.slice(text.indexOf('\n') + 1)
+    return { state: 'ok', text: text.startsWith('\uFEFF') ? text.slice(1) : text }
   } catch (err) {
     // A file that is there but cannot be read is the person's to fix; a missing one is a choice.
     return (await exists($, path)) ? { state: 'unreadable', error: message(err) } : { state: 'missing' }
@@ -148,15 +305,26 @@ async function readJson($: Api, path: string): Promise<JsonRead> {
   }
 }
 
-// '' once the file is gone, else why it is still there. $.fs.remove arrived in Claude Code
-// 2.1.345; on older versions the method does not exist and calling it throws a TypeError.
+// What $.fs.remove says when it does not exist: it arrived in Claude Code 2.1.345.
+const NO_REMOVE = 'this version of Claude Code cannot delete files from a mod; 2.1.345 can'
+
+// '' once the file is gone, else why it is still there. On older versions the method does not
+// exist and calling it throws a TypeError.
 export async function removeFile($: Api, path: string): Promise<string> {
   try {
     await $.fs.remove(path)
     return ''
   } catch (err) {
-    if (err instanceof TypeError) return 'this version of Claude Code cannot delete files from a mod; 2.1.345 can'
+    if (err instanceof TypeError) return NO_REMOVE
     return (await exists($, path)) ? message(err) : ''
+  }
+}
+
+async function listDir($: Api, path: string): Promise<FsEntry[]> {
+  try {
+    return await $.fs.list(path)
+  } catch {
+    return []
   }
 }
 
@@ -166,6 +334,8 @@ export async function removeFile($: Api, path: string): Promise<string> {
 // the id is new and compose has run before, so the new id simply has no record yet.
 let composedHere = false
 let turnsAtStart = 0
+// When session.start ran in this process, by the host's clock; 0 when it has not.
+let startedAt = 0
 
 const warned = new Set<string>()
 
@@ -189,44 +359,49 @@ export type ComposeRecord = {
   surfaces: string[]
   traits: string[]
   model: string
+  // Every id the engine composed, in order.
   sections: string[]
+  // The engine ids that were left out: the body, and what drop-sections names.
+  dropped: string[]
+  // The sections other plugins added; they go out whatever souffleur does.
+  pluginSections: string[]
   layout: Layout
   swapped: boolean
   why: Why
 }
 
-// The engine composes for every request; the record changes only when the facts do.
+// The engine composes for every request; the record is written again only when the facts
+// change, or when the file is gone (the hook and other sessions prune the newest 200).
 let lastRecord = ''
+// Per session id this process composed for: '' once its record was written, else why not.
+const recordWrites = new Map<string, string>()
 
-async function writeRecord($: Api, path: string, rec: Omit<ComposeRecord, 'v' | 'at'>): Promise<void> {
+async function writeRecord($: Api, path: string, id: string, rec: Omit<ComposeRecord, 'v' | 'at'>): Promise<void> {
   const key = `${path}\n${JSON.stringify(rec)}`
-  if (key === lastRecord) return
+  if (key === lastRecord && (await exists($, path))) return
   try {
     const at = new Date(await $.clock.now()).toISOString()
     const full: ComposeRecord = { v: 1, at, ...rec }
     await $.fs.write(path, `${JSON.stringify(full, null, 2)}\n`)
     lastRecord = key
-  } catch {
+    recordWrites.set(id, '')
+  } catch (err) {
     // The record serves /souffleur status; losing one never changes the prompt.
+    recordWrites.set(id, message(err))
   }
 }
 
-// The names of the records past the newest `keep`, oldest last.
-export const staleRecords = (entries: readonly FsEntry[], keep: number): string[] =>
+// The names of the records past the newest `keep`, oldest last; `spare` is never among them.
+export const staleRecords = (entries: readonly FsEntry[], keep: number, spare = ''): string[] =>
   entries
     .filter(f => f.kind === 'file' && f.name.endsWith('.json'))
     .sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : 1))
     .slice(keep)
     .map(f => f.name)
+    .filter(name => name !== spare)
 
-async function pruneRecords($: Api, dir: string): Promise<void> {
-  let entries: FsEntry[]
-  try {
-    entries = await $.fs.list(dir)
-  } catch {
-    return
-  }
-  for (const name of staleRecords(entries, KEEP_RECORDS)) {
+async function pruneRecords($: Api, dir: string, id: string): Promise<void> {
+  for (const name of staleRecords(await listDir($, dir), KEEP_RECORDS, id === '' ? '' : `${id}.json`)) {
     // Where one removal fails, the rest fail the same way (an older Claude Code, a read-only disk).
     if ((await removeFile($, `${dir}/${name}`)) !== '') return
   }
@@ -286,6 +461,24 @@ export async function turnOff($: Api, dir: string): Promise<string> {
   return "souffleur is off: sessions started from now on get Claude Code's own system prompt, and the Desktop shim passes everything through. /souffleur on switches it back."
 }
 
+// Deletes every state/heal/<key>.json, so a version directory the hook gave up on is tried
+// again. Answers the files still there and why.
+async function clearHeal($: Api, dir: string): Promise<{ left: string[]; why: string }> {
+  const heal = `${dir}/state/heal`
+  const left: string[] = []
+  let why = ''
+  for (const entry of await listDir($, heal)) {
+    if (entry.kind !== 'file' || !entry.name.endsWith('.json')) continue
+    const path = `${heal}/${entry.name}`
+    const failed = await removeFile($, path)
+    if (failed !== '') {
+      left.push(path)
+      why = failed
+    }
+  }
+  return { left, why }
+}
+
 export async function desktopOn($: Api, dir: string): Promise<string> {
   // A pending uninstall outranks consent in the hook, so it has to go first.
   const uninstall = `${dir}/uninstall`
@@ -298,10 +491,18 @@ export async function desktopOn($: Api, dir: string): Promise<string> {
     const failed = await create($, consent, CONSENT_NOTE)
     if (failed !== '') return `Desktop is not opted in: ${failed}`
   }
-  return [
-    'Desktop: opted in. The next Desktop session installs the shim into the CLI it runs from; sessions started after that run through it.',
-    'On a host that Desktop reaches over SSH, run `souffleur install` there instead. /souffleur desktop off undoes it.',
-  ].join('\n')
+  const lines = ['Desktop: opted in. The next Desktop session installs the shim into the CLI it runs from; sessions started after that run through it.']
+  // The hook installs nothing while off exists, so the promise above waits for /souffleur on.
+  if (await exists($, `${dir}/off`)) lines.push(`souffleur is off (${dir}/off exists), so the install waits until /souffleur on.`)
+  lines.push('On a host that Desktop reaches over SSH, run `souffleur install` there instead. /souffleur desktop off undoes it.')
+  const heal = await clearHeal($, dir)
+  if (heal.left.length > 0) {
+    lines.push(
+      `The hook had stopped retrying ${heal.left.length === 1 ? 'one Desktop version' : `${heal.left.length} Desktop versions`}, and ${heal.why === NO_REMOVE ? NO_REMOVE : `the record could not be deleted (${heal.why})`}. Delete it by hand to let the hook try again:`,
+      `  rm ${heal.left.map(quote).join(' ')}`,
+    )
+  }
+  return lines.join('\n')
 }
 
 export async function desktopOff($: Api, dir: string): Promise<string> {
@@ -316,10 +517,10 @@ export async function desktopOff($: Api, dir: string): Promise<string> {
     const failed = await removeFile($, consent)
     if (failed !== '') return byHand('Desktop is opting out, but the shim would come back', consent, failed)
   }
-  return [
-    'Desktop: opted out. The next session started from each installed Desktop version restores its CLI.',
-    'To restore every version at once, run `souffleur uninstall` in a terminal.',
-  ].join('\n')
+  const lines = ['Desktop: opted out. The next session started from each installed Desktop version restores its CLI.']
+  if (await exists($, `${dir}/off`)) lines.push('souffleur is off, which does not hold the restore back.')
+  lines.push('To restore every version at once, run `souffleur uninstall` in a terminal.')
+  return lines.join('\n')
 }
 
 // ---- /souffleur status -----------------------------------------------------------------------
@@ -330,33 +531,53 @@ export type StatusFacts = {
   off: boolean
   prompt: FileRead
   append: FileRead
+  drop: FileRead
   consent: boolean
   uninstall: boolean
   session: string
   // A request went out from this process and prompt.compose never ran (see composedHere).
   skipped: boolean
+  // This process composed for this session id: '' when it wrote the record, else why it could
+  // not; undefined when it never composed for this id.
+  recordWrite: string | undefined
   compose: JsonRead
   report: JsonRead
+  // The report is missing and state/sessions is full of newer ones: it was pruned.
+  reportPruned: boolean
   shimLog: string[]
+}
+
+// Whether newer sessions pushed this session's report out of state/sessions: the hook keeps the
+// newest 200, so a missing report was pruned when 200 are there and none is older than this
+// session (a report is written within a few seconds of the session's start).
+async function reportPruned($: Api, dir: string): Promise<boolean> {
+  const reports = (await listDir($, `${dir}/state/sessions`)).filter(f => f.kind === 'file' && f.name.endsWith('.json'))
+  if (reports.length < KEEP_RECORDS) return false
+  const oldest = Math.min(...reports.map(f => f.mtimeMs))
+  return startedAt === 0 || oldest >= startedAt - 60_000
 }
 
 async function gatherStatus($: Api, dir: string): Promise<StatusFacts> {
   const session = await sessionId($)
   const none: JsonRead = { state: 'missing' }
   const build = await readFile($, `${$.plugin.root}/dist/BUILD`)
-  const log = await readFile($, `${dir}/log/shim.log`)
+  const log = await readFile($, `${dir}/log/shim.log`, LOG_TAIL)
+  const report = session === '' ? none : await readJson($, `${dir}/state/sessions/${session}.json`)
   return {
     dir,
     build: build.state === 'ok' ? build.text.trim() : '',
     off: await exists($, `${dir}/off`),
     prompt: await readFile($, `${dir}/prompt.md`),
     append: await readFile($, `${dir}/append.md`),
+    drop: await readFile($, `${dir}/drop-sections`),
     consent: await exists($, `${dir}/consent`),
     uninstall: await exists($, `${dir}/uninstall`),
     session,
     skipped: !composedHere && (await turnCount($)) > turnsAtStart,
+    recordWrite: recordWrites.get(session),
     compose: session === '' ? none : await readJson($, `${dir}/state/compose/${session}.json`),
-    report: session === '' ? none : await readJson($, `${dir}/state/sessions/${session}.json`),
+    report,
+    reportPruned: report.state === 'missing' && session !== '' && (await reportPruned($, dir)),
     shimLog: log.state === 'ok' ? tail(log.text, LOG_LINES) : [],
   }
 }
@@ -370,6 +591,8 @@ export const tail = (text: string, n: number): string[] =>
     .map(l => (l.length > 300 ? `${l.slice(0, 300)}...` : l))
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+const obj = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {})
 
 const fileLine = (name: string, file: FileRead, ok: (chars: number) => string, missing: string, blank: string): string => {
   if (file.state === 'missing') return `${name}: missing, ${missing}`
@@ -380,9 +603,11 @@ const fileLine = (name: string, file: FileRead, ok: (chars: number) => string, m
 const WHY: Record<Why, string> = {
   ok: 'swapped in',
   off: 'not swapped: souffleur is off',
-  'no-config-dir': 'not swapped: neither SOUFFLEUR_DIR nor HOME is set',
+  'no-config-dir': 'not swapped: SOUFFLEUR_DIR is not an absolute path and HOME is not set',
   teammate: 'not swapped: a teammate keeps the prompt its lead spawned it with',
   headless: 'not swapped: -p runs and Agent SDK sessions bring their own system prompt',
+  'no-report':
+    "not swapped: this Desktop build composes without surfaces, and this session's hook report, which tells the Desktop app's CLI from a claude -p started inside a Desktop session, is not there to say which this is",
   'no-prompt': 'not swapped: prompt.md is missing',
   'blank-prompt': 'not swapped: prompt.md holds only whitespace',
   'unreadable-prompt': 'not swapped: prompt.md could not be read',
@@ -392,6 +617,8 @@ const composeLines = (f: StatusFacts): string[] => {
   const c = f.compose
   if (c.state === 'unreadable') return [`Prompt: the compose record could not be read (${c.error})`]
   if (c.state === 'missing') {
+    if (f.recordWrite === '') return ['Prompt: composed, but the record was pruned since (souffleur keeps the newest 200); the next request writes it again']
+    if (f.recordWrite !== undefined) return [`Prompt: composed, but the record could not be written (${f.recordWrite})`]
     if (!f.skipped) return ['Prompt: not composed yet; no request has gone out in this session']
     return [
       'Prompt: prompt.compose never ran in this session, although /souffleur did.',
@@ -401,13 +628,27 @@ const composeLines = (f: StatusFacts): string[] => {
   const r = c.value
   const why = str(r.why) as Why
   const layout = str(r.layout)
-  const entrypoint = why === 'headless' ? ` (entrypoint ${str(r.entrypoint) || 'unset'})` : ''
-  const head = `Prompt: ${WHY[why] ?? `not swapped (${why || 'no reason recorded'})`}${entrypoint}`
+  const entrypoint = str(r.entrypoint)
+  const detail =
+    why === 'headless' && entrypoint === 'claude-desktop'
+      ? " (entrypoint claude-desktop, but this session's hook report says its CLI is not the Desktop app's: a claude -p started inside a Desktop session)"
+      : why === 'headless'
+        ? ` (entrypoint ${entrypoint || 'unset'})`
+        : ''
+  const head = `Prompt: ${WHY[why] ?? `not swapped (${why || 'no reason recorded'})`}${detail}`
   const lines = [`${head}; layout ${layout || 'unknown'}, model ${str(r.model) || 'unknown'}`]
+  const extra = strings(r.dropped).filter(id => !BODY_IDS.has(baseOf(id)))
+  if (extra.length > 0) lines.push(`  Also dropped (drop-sections): ${extra.join(', ')}`)
+  const plugins = strings(r.pluginSections)
+  if (plugins.length > 0) {
+    lines.push(`  Sections other plugins added, sent with it: ${plugins.join(', ')}`)
+    for (const id of plugins.filter(p => p.endsWith(':body'))) {
+      lines.push(`  Warning: ${id} looks like another mod's prompt body, so two bodies go out. Disable that mod to send prompt.md alone.`)
+    }
+  }
   if (layout === 'unknown') {
-    const ids = Array.isArray(r.sections) ? r.sections.map(String).join(', ') : ''
     lines.push(
-      `  Warning: Claude Code composed a layout souffleur does not know (sections: ${ids || 'none'}).`,
+      `  Warning: Claude Code composed a layout souffleur does not know (sections: ${strings(r.sections).join(', ') || 'none'}).`,
       '  prompt.md is still swapped in; check that sessions behave as expected and look for a souffleur update.',
     )
   }
@@ -416,28 +657,59 @@ const composeLines = (f: StatusFacts): string[] => {
 
 const ACTIONS: Record<string, string> = {
   none: 'nothing to do',
+  off: 'souffleur is off, so the hook installs and upgrades nothing (a pending /souffleur desktop off still restores)',
   'no-consent': 'the shim is not installed because Desktop is not opted in; /souffleur desktop on opts in',
   spare: 'this session started before the shim was installed (Desktop keeps one CLI ready); the next one runs through it',
+  installing: 'the hook was stopped mid-install; the next Desktop session tries again',
   installed: 'installed the shim; sessions started from now on run through it',
   upgraded: 'upgraded the shim; sessions started from now on run the new build',
   uninstalled: 'restored the CLI of this Desktop version',
   busy: 'another session held the install lock; the next session tries again',
-  'gave-up': 'stopped reinstalling: something undid the shim twice in a row for this Desktop version',
+  'gave-up': 'stopped trying to install into this Desktop version',
 }
 
-const markerLine = (report: Record<string, unknown>): string => {
-  const m = (typeof report.marker === 'object' && report.marker !== null ? report.marker : {}) as Record<string, unknown>
-  if (m.present !== true) return 'Shim: not in use for this session'
-  if (m.valid !== true) return 'Shim: a marker was inherited from another session; this CLI was not started by a shim'
-  const build = str(m.build)
-  const older = build !== '' && build !== str(report.build) ? `; the plugin is at ${str(report.build)}` : ''
-  return `Shim: build ${build || 'unknown'}, mode ${str(m.mode) || 'unknown'} (${str(m.why) || 'no reason'})${older}`
+// The marker state the hook classified (design.md, "The marker"). A report from before marker
+// states had only present and valid.
+const markerState = (m: Record<string, unknown>): string => str(m.state) || (m.present !== true ? 'none' : m.valid === true ? 'ours' : 'inherited')
+
+const markerLines = (report: Record<string, unknown>): string[] => {
+  const m = obj(report.marker)
+  const state = markerState(m)
+  switch (state) {
+    case 'none':
+      return ['Shim: not in use for this session']
+    case 'inherited':
+      return ["Shim: not in use; the marker in this CLI's environment was inherited from the process that started it"]
+    case 'unknown-protocol': {
+      const v = typeof m.v === 'number' ? ` with marker protocol v=${m.v}` : ' with a marker protocol this build does not know'
+      return [`Shim: a newer shim${v} runs this session, and souffleur leaves it alone; update the plugin`]
+    }
+    case 'newer-schema': {
+      const schema = typeof m.schema === 'number' ? ` (${m.schema})` : ''
+      return [`Shim: a newer shim that understands a newer config schema${schema} runs this session, and souffleur leaves it alone; update the plugin`]
+    }
+    case 'ours': {
+      const build = str(m.build)
+      const older = build !== '' && build !== str(report.build) ? `; the plugin is at ${str(report.build)}` : ''
+      // The hook's error, shown above, names the two directories when they differ.
+      const elsewhere =
+        m.sameDir === false
+          ? '; it reads another config directory than this session (SOUFFLEUR_DIR reaches it only from the environment Desktop starts with)'
+          : ''
+      return [`Shim: build ${build || 'unknown'}, mode ${str(m.mode) || 'unknown'} (${str(m.why) || 'no reason'})${older}${elsewhere}`]
+    }
+    default:
+      return [`Shim: marker state ${state}`]
+  }
 }
 
 const hookLines = (f: StatusFacts): string[] => {
   const h = f.report
   if (h.state === 'unreadable') return [`Hook: the report could not be read (${h.error})`]
   if (h.state === 'missing') {
+    if (f.reportPruned) {
+      return ['Hook: the report for this session was pruned: souffleur keeps the newest 200, and newer sessions have pushed this one out']
+    }
     return [
       'Hook: no report for this session. The SessionStart hook did not run: plugin hooks may be off',
       '  (Desktop sessions over SSH can leave them out), or there is no souffleur binary for this platform.',
@@ -445,14 +717,36 @@ const hookLines = (f: StatusFacts): string[] => {
   }
   const r = h.value
   const surface = str(r.surface)
-  if (surface === 'other' || surface === '') return ['Hook: ran; this CLI is not the Desktop app\'s, so there is nothing to install']
   const action = str(r.action)
-  const where = `${surface === 'ssh' ? 'Desktop over SSH' : 'Desktop'} CLI ${str(r.key) || str(r.cli)}`
-  const what =
-    action === 'failed'
-      ? `failed at ${str(r.step) || 'an unnamed step'}: ${str(r.error) || 'no message'}`
-      : (ACTIONS[action] ?? `action ${action || 'unknown'}`)
-  return [`Hook: ${where}: ${what}`, markerLine(r)]
+  const step = str(r.step)
+  const error = str(r.error)
+  const desktop = surface === 'desktop' || surface === 'ssh'
+  const where = desktop ? ` ${surface === 'ssh' ? 'Desktop over SSH' : 'Desktop'} CLI ${str(r.key) || str(r.cli)}:` : ''
+  // A failure comes first: the hook may have failed before it could tell which CLI this is.
+  if (action === 'failed') {
+    return [`Hook:${where} failed at ${step || 'an unnamed step'}: ${error || 'no message'}`, ...(desktop ? markerLines(r) : [])]
+  }
+  const errorLines = error === '' ? [] : [`  ${step === '' ? '' : `${step}: `}${error}`]
+  if (surface === 'other') return ["Hook: ran; this CLI is not the Desktop app's, so there is nothing to install", ...errorLines]
+  return [`Hook:${where} ${actionWords(action, surface, markerState(obj(r.marker)))}`, ...errorLines, ...(desktop ? markerLines(r) : [])]
+}
+
+// What the hook did, in words; `none` says why there was nothing to do where the marker tells.
+const actionWords = (action: string, surface: string, marker: string): string => {
+  if (action !== 'none') return ACTIONS[action] ?? `action ${action || 'unknown'}`
+  if (marker === 'unknown-protocol' || marker === 'newer-schema') return 'left alone'
+  // An SSH host is set up by hand, so the hook never installs there.
+  if (surface === 'ssh' && marker === 'none') return 'the shim is not installed on this host; run `souffleur install` there'
+  return ACTIONS.none ?? 'nothing to do'
+}
+
+const desktopLine = (f: StatusFacts): string => {
+  if (f.uninstall) {
+    const off = f.off ? ', even while souffleur is off' : ''
+    return `Desktop: opting out; the next session from each installed Desktop version restores its CLI${off}`
+  }
+  if (f.consent) return f.off ? 'Desktop: opted in; the install waits until /souffleur on' : 'Desktop: opted in'
+  return 'Desktop: not opted in (/souffleur desktop on)'
 }
 
 export const formatStatus = (f: StatusFacts): string => {
@@ -474,13 +768,14 @@ export const formatStatus = (f: StatusFacts): string => {
       'so the block Desktop appends is left as it is',
       'so the block Desktop appends is removed',
     ),
-    f.uninstall
-      ? 'Desktop: opting out; the next session from each installed Desktop version restores its CLI'
-      : f.consent
-        ? 'Desktop: opted in'
-        : 'Desktop: not opted in (/souffleur desktop on)',
-    '',
   ]
+  // Absent by default, so only shown when there is one.
+  if (f.drop.state === 'unreadable') lines.push(`drop-sections: unreadable (${f.drop.error}), so only the body is dropped`)
+  if (f.drop.state === 'ok') {
+    const ids = parseDropList(f.drop.text)
+    lines.push(`drop-sections: ${ids.length === 0 ? 'no ids' : ids.join(', ')}`)
+  }
+  lines.push(desktopLine(f), '')
   if (f.session === '') {
     lines.push("This session: Claude Code gave no usable session id, so this session's records cannot be found")
   } else {
@@ -497,7 +792,7 @@ async function runCommand($: Api, args: string): Promise<string> {
   if (command === undefined) return `Unknown subcommand: ${args.trim()}\n${USAGE}`
   if (command === 'help') return USAGE
   const dir = await configDir($)
-  if (dir === '') return 'souffleur has no config directory: neither SOUFFLEUR_DIR nor HOME is set.'
+  if (dir === '') return 'souffleur has no config directory: SOUFFLEUR_DIR is not an absolute path and HOME is not set.'
   if (command === 'on') return turnOn($, dir)
   if (command === 'off') return turnOff($, dir)
   if (command === 'desktop on') return desktopOn($, dir)
@@ -523,19 +818,25 @@ export const register: Register = on => {
     composedHere = true
     const dir = await configDir($)
     const entrypoint = await entrypointOf($)
-    const decision = await decide($, dir, e, entrypoint)
+    const id = await sessionId($)
+    const decision = await decide($, dir, e, entrypoint, id)
     const ids = engine.sections.map(s => s.id)
     const layout = layoutOf(ids)
-    const id = await sessionId($)
-    if (dir !== '' && id !== '') {
-      await writeRecord($, `${dir}/state/compose/${id}.json`, {
+    const swap = decision.body === undefined ? undefined : swapBody(engine.sections, decision.body, decision.drop)
+    // An in-process teammate's render and a measuring render (/context) are not what this
+    // session sends, so they leave its record alone.
+    const sent = !e.traits.includes('teammate') && !e.traits.includes('analysis')
+    if (dir !== '' && id !== '' && sent) {
+      await writeRecord($, `${dir}/state/compose/${id}.json`, id, {
         entrypoint,
         surfaces: [...e.surfaces],
         traits: [...e.traits],
         model: e.model,
         sections: ids,
+        dropped: swap?.dropped ?? [],
+        pluginSections: swap?.pluginSections ?? pluginSectionsOf(ids),
         layout,
-        swapped: decision.body !== undefined,
+        swapped: swap !== undefined,
         why: decision.why,
       })
     }
@@ -546,7 +847,7 @@ export const register: Register = on => {
         `${dir}/prompt.md is there but could not be read (${decision.error}), so this session uses Claude Code's own system prompt. Fix the file and start a new session.`,
       )
     }
-    if (decision.body === undefined) return engine
+    if (swap === undefined) return engine
     if (layout === 'unknown') {
       warnOnce(
         $,
@@ -554,13 +855,14 @@ export const register: Register = on => {
         `Claude Code composed a system prompt layout souffleur does not know (sections: ${ids.join(', ')}). prompt.md was swapped in anyway; run /souffleur status, and look for a souffleur update.`,
       )
     }
-    return { sections: swapBody(engine.sections, decision.body) }
+    return { sections: swap.sections }
   })
 
   on('session.start', async ($, e, next) => {
     turnsAtStart = Math.max(0, await turnCount($))
+    startedAt = await now($)
     const dir = await configDir($)
-    if (dir !== '') await pruneRecords($, `${dir}/state/compose`)
+    if (dir !== '') await pruneRecords($, `${dir}/state/compose`, await sessionId($))
     // Last: a registration that throws would skip everything after it in this hook.
     await registerCommand($)
     return next(e)

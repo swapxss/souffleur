@@ -1,8 +1,10 @@
 name: Release
 
-# On a version tag: rebuild the plugin zip from the tagged commit, fail unless its sha256 is the
-# one scripts/release.sh wrote into .claude-plugin/marketplace.json (which proves the zip people
-# install can be rebuilt from the source), then attach it to the GitHub release for the tag.
+# On a version tag: run the CI checks on the tagged commit, rebuild the plugin zip from it, fail
+# unless its sha256 is the one scripts/release.sh wrote into .claude-plugin/marketplace.json
+# (which proves the zip people install can be rebuilt from the source), then attach it to the
+# GitHub release for the tag. A tag is often pushed before its branch, so CI may never have run
+# on this commit; nothing is published unless the checks pass here.
 
 on:
   push:
@@ -12,7 +14,13 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
+    needs: checks
     # The same OS as the machine scripts/release.sh normally runs on, so zip and the Go
     # toolchain write the same bytes.
     runs-on: macos-latest

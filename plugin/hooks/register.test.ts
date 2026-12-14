@@ -1,10 +1,15 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
+  cleanPath,
   desktopOff,
   desktopOn,
+  ENGINE_IDS,
   formatStatus,
+  isEngineId,
   layoutOf,
   parseCommand,
+  parseDropList,
+  resolveConfigDir,
   sessionKind,
   staleRecords,
   swapBody,
@@ -39,29 +44,37 @@ const LEAN = [
   sec('other:tail'),
 ]
 const FULL = ['intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone'].map(id => sec(id, 'shared')).concat([sec('memory'), sec('env_info_simple')])
-const BARE = [sec('bare', 'shared')]
 const STRANGE = [sec('opening', 'shared'), sec('memory'), sec('env_info_simple')]
 const ids = (sections: readonly { id: string }[]) => sections.map(s => s.id)
+
+const bytes = (text: string) => new TextEncoder().encode(text).length
 
 type Host = {
   env?: Record<string, string>
   files?: Files
   unreadable?: string[]
+  // Paths that are FIFOs: stat says `other`, and reading one would hang a real session.
+  fifos?: string[]
   engine?: Section[]
   session?: string | (() => string)
   turns?: number | (() => number)
   // Every $.fs.write is refused with this reason.
   writeFails?: string
+  // The modification time $.fs.list gives a file; by default its place in the listing.
+  mtime?: (path: string, i: number) => number
 }
 
-// Registers every stub the mod may call and returns what it wrote and logged.
+// Registers every stub the mod may call and returns what it wrote, read and logged.
 const host = (on: any, h: Host = {}) => {
   const files = new Map(Object.entries(h.files ?? {}))
   const unreadable = new Set(h.unreadable ?? [])
+  const fifos = new Set(h.fifos ?? [])
   const logs: { text: string; to: string }[] = []
   const registered: { name: string; argumentHint?: string }[] = []
+  const reads: { path: string; offset?: number; length?: number }[] = []
   let writes = 0
-  const has = (p: string) => files.has(p) || unreadable.has(p) || [...files.keys()].some(k => k.startsWith(`${p}/`))
+  const isDir = (p: string) => [...files.keys(), ...unreadable, ...fifos].some(k => k.startsWith(`${p}/`))
+  const has = (p: string) => files.has(p) || unreadable.has(p) || fifos.has(p) || isDir(p)
 
   mock.env(on, h.env ?? { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'cli' })
   mock.clock(on, { now: NOW })
@@ -78,10 +91,22 @@ const host = (on: any, h: Host = {}) => {
     return { value: undefined }
   })
   on('fs.exists', ($: unknown, e: { path: string }) => ({ value: has(e.path) }))
-  on('fs.read', ($: unknown, e: { path: string }) => {
-    if (unreadable.has(e.path)) return { deny: `EACCES: permission denied, open '${e.path}'` }
+  on('fs.stat', ($: unknown, e: { path: string }) => {
     const text = files.get(e.path)
-    return text === undefined ? { deny: `ENOENT: no such file or directory, open '${e.path}'` } : { value: text }
+    if (text !== undefined) return { value: { kind: 'file', size: bytes(text), mtimeMs: NOW, isLink: false } }
+    if (unreadable.has(e.path)) return { value: { kind: 'file', size: 1, mtimeMs: NOW, isLink: false } }
+    if (fifos.has(e.path)) return { value: { kind: 'other', size: 0, mtimeMs: NOW, isLink: false } }
+    if (isDir(e.path)) return { value: { kind: 'dir', size: 0, mtimeMs: NOW, isLink: false } }
+    return { deny: `stat ${e.path} failed: ENOENT` }
+  })
+  on('fs.read', ($: unknown, e: { path: string; offset?: number; length?: number }) => {
+    reads.push({ path: e.path, offset: e.offset, length: e.length })
+    if (unreadable.has(e.path)) return { deny: `EACCES: permission denied, open '${e.path}'` }
+    if (fifos.has(e.path)) return { deny: `a range reads only a file: ${e.path}` }
+    const text = files.get(e.path)
+    if (text === undefined) return { deny: `ENOENT: no such file or directory, open '${e.path}'` }
+    // Character offsets stand in for byte offsets: the files here are ASCII past their start.
+    return { value: text.slice(e.offset ?? 0) }
   })
   on('fs.write', ($: unknown, e: { path: string; text: string }) => {
     writes += 1
@@ -90,11 +115,25 @@ const host = (on: any, h: Host = {}) => {
     return { value: undefined }
   })
   on('fs.list', ($: unknown, e: { path: string }) => {
-    const names = [...files.keys()].filter(k => k.startsWith(`${e.path}/`)).map(k => k.slice(e.path.length + 1))
-    if (names.length === 0) return { deny: `ENOENT: no such file or directory, scandir '${e.path}'` }
-    return { value: names.map((name, i) => ({ name, kind: 'file', size: 2, mtimeMs: i, isLink: false })) }
+    const children = new Map<string, 'file' | 'dir'>()
+    for (const k of files.keys()) {
+      if (!k.startsWith(`${e.path}/`)) continue
+      const rest = k.slice(e.path.length + 1)
+      const cut = rest.indexOf('/')
+      children.set(cut < 0 ? rest : rest.slice(0, cut), cut < 0 ? 'file' : 'dir')
+    }
+    if (children.size === 0) return { deny: `ENOENT: no such file or directory, scandir '${e.path}'` }
+    return {
+      value: [...children].map(([name, kind], i) => ({
+        name,
+        kind,
+        size: kind === 'file' ? bytes(files.get(`${e.path}/${name}`) ?? '') : 0,
+        mtimeMs: kind === 'file' ? (h.mtime?.(`${e.path}/${name}`, i) ?? i) : 0,
+        isLink: false,
+      })),
+    }
   })
-  return { files, logs, registered, writes: () => writes }
+  return { files, logs, registered, reads, writes: () => writes }
 }
 
 const facts = (surfaces: string[], traits: string[] = ['lean']) => ({
@@ -111,66 +150,180 @@ const record = (files: Map<string, string>, session = 'sess-1') => {
   return text === undefined ? undefined : JSON.parse(text)
 }
 
+const run = async ($: any, args: string) => (await $.command.run({ command: 'souffleur', args })).text as string
+
+const REPORT = {
+  v: 1,
+  at: '2026-12-14T05:00:00Z',
+  build: '0.1.0+3c91ecc',
+  source: 'startup',
+  surface: 'desktop',
+  cli: '/x/claude-code/2.1.345/e2e7c90ab5e3/claude.app/Contents/MacOS/claude.real',
+  key: '2.1.345-e2e7c90ab5e3',
+  marker: { present: true, state: 'ours', valid: true, pid: 4242, build: '0.1.0+3c91ecc', mode: 'rewrite', why: 'ok', sameDir: true },
+  action: 'none',
+  step: '',
+  error: '',
+  ms: 12,
+}
+
+const reportFile = (over: Record<string, unknown> = {}, session = 'sess-1'): Files => ({
+  [`${DIR}/state/sessions/${session}.json`]: JSON.stringify({ ...REPORT, ...over }),
+})
+
 // ---- Which sessions -----------------------------------------------------------------------
 
-const SWAPPED = ['other:shared-note', 'souffleur:body', 'memory', 'env_info_simple', 'other:tail']
+// pronouns and context_management are session mechanics, not the body: they stay.
+const SWAPPED = ['other:shared-note', 'souffleur:body', 'pronouns', 'memory', 'env_info_simple', 'context_management', 'other:tail']
 const UNTOUCHED = ids(LEAN)
 
-const ROWS: { name: string; entrypoint: string; surfaces: string[]; traits: string[]; swap: boolean }[] = [
+// What real sessions carry: Desktop and VS Code run the CLI with a piped stdout, so they are
+// non-interactive and carry `print` just as -p and the SDK do (finding mod#0).
+const ROWS: { name: string; entrypoint: string; surfaces: string[]; traits: string[]; report?: string; swap: boolean; why?: string }[] = [
   { name: 'terminal', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean'], swap: true },
   // A background session runs the REPL without a terminal in front of it and still reports one.
   { name: 'background session', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean', 'skills'], swap: true },
-  { name: 'VS Code, surfaces reported', entrypoint: 'claude-vscode', surfaces: ['vscode'], traits: ['lean'], swap: true },
-  { name: 'VS Code, empty surfaces', entrypoint: 'claude-vscode', surfaces: [], traits: ['lean'], swap: true },
-  { name: 'Desktop 2.1.345 and later', entrypoint: 'claude-desktop', surfaces: ['desktop'], traits: ['lean'], swap: true },
-  { name: 'older Desktop, empty surfaces', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean'], swap: true },
-  { name: 'claude -p from a Desktop Bash tool', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], swap: false },
-  { name: 'claude -p', entrypoint: 'sdk-cli', surfaces: [], traits: ['lean', 'print'], swap: false },
-  { name: 'Agent SDK, Python', entrypoint: 'sdk-py', surfaces: [], traits: ['print', 'sdk-preset'], swap: false },
-  { name: 'Agent SDK, TypeScript', entrypoint: 'sdk-ts', surfaces: [], traits: ['print'], swap: false },
-  { name: 'teammate', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean', 'teammate'], swap: false },
+  { name: 'VS Code', entrypoint: 'claude-vscode', surfaces: ['vscode'], traits: ['lean', 'print'], swap: true },
+  { name: 'Desktop 2.1.345 and later', entrypoint: 'claude-desktop', surfaces: ['desktop'], traits: ['lean', 'print'], swap: true },
+  { name: 'older Desktop, empty surfaces, report says desktop', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print', 'skills'], report: 'desktop', swap: true },
+  { name: 'older Desktop over SSH, report says ssh', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'ssh', swap: true },
+  { name: 'claude -p from a Desktop Bash tool, report says other', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'other', swap: false, why: 'headless' },
+  { name: 'older Desktop without a report', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], swap: false, why: 'no-report' },
+  { name: 'older Desktop whose hook failed before it classified', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: '', swap: false, why: 'no-report' },
+  { name: 'claude -p', entrypoint: 'sdk-cli', surfaces: [], traits: ['lean', 'print'], swap: false, why: 'headless' },
+  // A report never makes -p swap: the fallback is for the Desktop entrypoint alone.
+  { name: 'claude -p with a desktop report', entrypoint: 'sdk-cli', surfaces: [], traits: ['lean', 'print'], report: 'desktop', swap: false, why: 'headless' },
+  { name: 'Agent SDK, Python', entrypoint: 'sdk-py', surfaces: [], traits: ['print', 'sdk-preset'], swap: false, why: 'headless' },
+  { name: 'Agent SDK, TypeScript', entrypoint: 'sdk-ts', surfaces: [], traits: ['print'], swap: false, why: 'headless' },
+  // Finding mod#7, settled in design.md: a teammate in a tmux or iTerm pane is its own terminal
+  // session, without the `teammate` trait, and is swapped like one.
+  { name: 'pane teammate (tmux or iTerm)', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean'], swap: true },
 ]
 
 for (const row of ROWS) {
   test(`session rule: ${row.name} ${row.swap ? 'swaps' : 'passes through'}`, async ($, on) => {
     const { files } = host(on, {
       env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: row.entrypoint },
-      files: { [`${DIR}/prompt.md`]: BODY },
+      files: { [`${DIR}/prompt.md`]: BODY, ...(row.report === undefined ? {} : reportFile({ surface: row.report })) },
     })
     const { sections } = await $.prompt.compose(facts(row.surfaces, row.traits))
     expect(ids(sections)).toEqual(row.swap ? SWAPPED : UNTOUCHED)
     const rec = record(files)
     expect(rec.swapped).toBe(row.swap)
-    expect(rec.why).toBe(row.swap ? 'ok' : row.traits.includes('teammate') ? 'teammate' : 'headless')
+    expect(rec.why).toBe(row.swap ? 'ok' : (row.why ?? ''))
     expect(rec.entrypoint).toBe(row.entrypoint)
   })
 }
 
-test('sessionKind: no entrypoint and no surfaces passes through', () => {
-  expect(sessionKind({ surfaces: [], traits: [] }, '')).toBe('headless')
-  expect(sessionKind({ surfaces: [], traits: ['teammate'] }, 'claude-desktop')).toBe('teammate')
+test('in-process teammate: passes through and leaves the record alone', async ($, on) => {
+  const { files } = host(on, { files: { [`${DIR}/prompt.md`]: BODY } })
+  const { sections } = await $.prompt.compose(facts(['terminal'], ['lean', 'teammate']))
+  expect(ids(sections)).toEqual(UNTOUCHED)
+  expect(record(files)).toBeUndefined()
 })
 
-// ---- What the prompt becomes ----------------------------------------------------------------
+test('sessionKind: the Desktop fallback needs the entrypoint and a desktop or ssh report', () => {
+  expect(sessionKind({ surfaces: [], traits: [] }, '')).toBe('headless')
+  expect(sessionKind({ surfaces: [], traits: ['teammate'] }, 'claude-desktop', 'desktop')).toBe('teammate')
+  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop', 'desktop')).toBe('swap')
+  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop', 'other')).toBe('headless')
+  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop')).toBe('no-report')
+  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-vscode', 'desktop')).toBe('headless')
+})
 
-test('swap: body text as written, shared sections first, memory, env and plugin sections kept in order', async ($, on) => {
+test('Desktop fallback: once a report said desktop, a pruned report does not turn the swap off', async ($, on) => {
+  let session = 'sess-1'
+  const { files } = host(on, {
+    env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' },
+    files: { [`${DIR}/prompt.md`]: BODY, ...reportFile({ surface: 'desktop' }) },
+    session: () => session,
+  })
+  await $.prompt.compose(facts([], ['lean', 'print']))
+  files.delete(`${DIR}/state/sessions/sess-1.json`)
+  // The same process after /clear: a new id whose report is not there yet.
+  session = 'sess-2'
+  const { sections } = await $.prompt.compose(facts([], ['lean', 'print']))
+  expect(ids(sections)).toEqual(SWAPPED)
+})
+
+// ---- What the prompt becomes (finding mod#1) -----------------------------------------------
+
+test('swap: body text as written, shared sections first, every other section kept in order', async ($, on) => {
   host(on, { files: { [`${DIR}/prompt.md`]: BODY } })
   const { sections } = await $.prompt.compose(facts(['terminal']))
   expect(sections.map(s => [s.id, s.scope])).toEqual([
     ['other:shared-note', 'shared'],
     ['souffleur:body', 'session'],
+    ['pronouns', 'session'],
     ['memory', 'session'],
     ['env_info_simple', 'session'],
+    ['context_management', 'session'],
     ['other:tail', 'session'],
   ])
   expect(sections[1]?.text).toBe(BODY)
-  expect(sections[2]?.text).toBe('text of memory')
+  expect(sections[3]?.text).toBe('text of memory')
+})
+
+test('swap keeps the session mechanics: background jobs, focus view, the message tool, skills', async ($, on) => {
+  const mechanics = ['communication:send_user_msg', 'session_guidance', 'memory', 'env_info_static', 'bg-session', 'context_management', 'brief', 'focus_mode', 'act_dont_rederive']
+  const engine = [sec('lean_body', 'shared'), sec('memory_static', 'shared'), ...mechanics.map(id => sec(id))]
+  const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY } })
+  const { sections } = await $.prompt.compose(facts(['terminal'], ['lean', 'sdk-preset']))
+  expect(ids(sections)).toEqual(['memory_static', 'souffleur:body', ...mechanics])
+  expect(record(files).dropped).toEqual(['lean_body'])
+})
+
+test('swap drops the six sections of the full body, with or without an engine suffix', () => {
+  const engine = [...FULL.slice(0, 5), sec('tone:L', 'shared'), sec('memory'), sec('env_info_simple')]
+  const out = swapBody(engine, 'new')
+  expect(ids(out.sections)).toEqual(['souffleur:body', 'memory', 'env_info_simple'])
+  expect(out.dropped).toEqual(['intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone:L'])
 })
 
 test('swapBody: an earlier souffleur:body is replaced, not duplicated', () => {
   const out = swapBody([sec('lean_body', 'shared'), sec('souffleur:body'), sec('memory')], 'new')
-  expect(ids(out)).toEqual(['souffleur:body', 'memory'])
-  expect(out[0]?.text).toBe('new')
+  expect(ids(out.sections)).toEqual(['souffleur:body', 'memory'])
+  expect(out.sections[0]?.text).toBe('new')
+})
+
+test('isEngineId: bare names and known names with a suffix belong to the engine, the rest to plugins', () => {
+  expect(isEngineId('memory')).toBe(true)
+  expect(isEngineId('a_new_engine_section')).toBe(true)
+  expect(isEngineId('memory:L')).toBe(true)
+  expect(isEngineId('lean_body:x')).toBe(true)
+  expect(isEngineId('sp-swap:body')).toBe(false)
+  expect(isEngineId('other:tail')).toBe(false)
+  for (const id of ['lean_body', 'intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone', 'bg-session', 'focus_mode', 'brief', 'session_guidance']) {
+    expect(ENGINE_IDS.has(id)).toBe(true)
+  }
+})
+
+test('drop-sections: drops the engine sections it names, never a section of another plugin', async ($, on) => {
+  const engine = [sec('lean_body', 'shared'), sec('pronouns'), sec('communication:send_user_msg'), sec('memory'), sec('other:tail')]
+  const dropText = '\uFEFF# what I do not want\npronouns   # its own comment\n\ncommunication\nother:tail\n'
+  const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY, [`${DIR}/drop-sections`]: dropText } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(['souffleur:body', 'memory', 'other:tail'])
+  const rec = record(files)
+  expect(rec.dropped).toEqual(['lean_body', 'pronouns', 'communication:send_user_msg'])
+  expect(rec.pluginSections).toEqual(['other:tail'])
+  expect(await run($, 'status')).toContain('Also dropped (drop-sections): pronouns, communication:send_user_msg')
+})
+
+test('drop-sections: a suffixed entry drops that id alone', () => {
+  const engine = [sec('lean_body', 'shared'), sec('memory:L'), sec('memory')]
+  expect(ids(swapBody(engine, 'b', ['memory:L']).sections)).toEqual(['souffleur:body', 'memory'])
+  expect(ids(swapBody(engine, 'b', ['memory']).sections)).toEqual(['souffleur:body'])
+})
+
+test('parseDropList: one id per line, comments and blank lines skipped', () => {
+  expect(parseDropList('a\n  b  \n# c\nd # e\n\n')).toEqual(['a', 'b', 'd'])
+})
+
+test('drop-sections is not applied when nothing is swapped', async ($, on) => {
+  host(on, { files: { [`${DIR}/drop-sections`]: 'memory\n' } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(UNTOUCHED)
 })
 
 test('off: the engine prompt goes out unchanged', async ($, on) => {
@@ -197,6 +350,12 @@ test('blank prompt.md counts as missing', async ($, on) => {
   expect(logs).toEqual([])
 })
 
+test('prompt.md with a UTF-8 BOM: the BOM is not sent', async ($, on) => {
+  host(on, { files: { [`${DIR}/prompt.md`]: `\uFEFF${BODY}` } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(sections[1]?.text).toBe(BODY)
+})
+
 test('unreadable prompt.md: unchanged, and the person is told once per session', async ($, on) => {
   const { files, logs } = host(on, { unreadable: [`${DIR}/prompt.md`] })
   const first = await $.prompt.compose(facts(['terminal']))
@@ -209,6 +368,74 @@ test('unreadable prompt.md: unchanged, and the person is told once per session',
   expect(logs[0]?.text).toContain('EACCES')
 })
 
+test('a FIFO where prompt.md belongs is never read, so it cannot hang the request', async ($, on) => {
+  const { files, reads, logs } = host(on, { fifos: [`${DIR}/prompt.md`] })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(UNTOUCHED)
+  expect(reads.filter(r => r.path === `${DIR}/prompt.md`)).toEqual([])
+  expect(record(files).why).toBe('unreadable-prompt')
+  expect(logs[0]?.text).toContain('not a regular file')
+})
+
+test('prompt.md over 4 MiB reads as unreadable, and every read asks for a bounded range', async ($, on) => {
+  const { files, reads } = host(on, { files: { [`${DIR}/prompt.md`]: 'x'.repeat((4 << 20) + 1), [`${DIR}/drop-sections`]: 'pronouns\n' } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(UNTOUCHED)
+  expect(record(files).why).toBe('unreadable-prompt')
+  expect(reads.filter(r => r.path === `${DIR}/prompt.md`)).toEqual([])
+  files.set(`${DIR}/prompt.md`, BODY)
+  await $.prompt.compose(facts(['terminal']))
+  expect(reads.length).toBeGreaterThan(0)
+  for (const r of reads) expect([r.offset, r.length]).toEqual([0, 4 << 20])
+})
+
+// ---- The config directory (finding contract#3) ---------------------------------------------
+
+test('resolveConfigDir mirrors internal/config.Dir', () => {
+  const cases: [string, string, string][] = [
+    ['', '/h', '/h/.claude/souffleur'],
+    ['/x/y/', '/h', '/x/y'],
+    ['~/s', '/h', '/h/s'],
+    ['rel/dir', '/h', '/h/.claude/souffleur'],
+    ['~', '/h', '/h/.claude/souffleur'],
+    ['./x', '/h', '/h/.claude/souffleur'],
+    ['~/', '/h', '/h'],
+    ['//a/./b/../c//', '/h', '/a/c'],
+    ['', '/home/me/', '/home/me/.claude/souffleur'],
+    ['/abs', '', '/abs'],
+    ['~/s', '', ''],
+    ['rel', '', ''],
+  ]
+  for (const [dir, home, want] of cases) expect([dir, home, resolveConfigDir(dir, home)]).toEqual([dir, home, want])
+})
+
+test('cleanPath folds dots and slashes as Go does', () => {
+  expect(cleanPath('/a/../../b')).toBe('/b')
+  expect(cleanPath('a/../../b')).toBe('../b')
+  expect(cleanPath('/')).toBe('/')
+  expect(cleanPath('')).toBe('.')
+})
+
+test('config directory: a relative SOUFFLEUR_DIR is ignored, so nothing lands in the project', async ($, on) => {
+  const { files } = host(on, {
+    env: { SOUFFLEUR_DIR: '~souf', HOME: '/home/me', CLAUDE_CODE_ENTRYPOINT: 'cli' },
+    files: { '/home/me/.claude/souffleur/prompt.md': BODY },
+  })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(SWAPPED)
+  expect([...files.keys()].filter(k => !k.startsWith('/home/me/.claude/souffleur/'))).toEqual([])
+})
+
+test('config directory: a leading ~/ is expanded against HOME', async ($, on) => {
+  const { files } = host(on, {
+    env: { SOUFFLEUR_DIR: '~/souf', HOME: '/home/me', CLAUDE_CODE_ENTRYPOINT: 'cli' },
+    files: { '/home/me/souf/prompt.md': BODY },
+  })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(SWAPPED)
+  expect(files.has('/home/me/souf/state/compose/sess-1.json')).toBe(true)
+})
+
 test('config directory: HOME when SOUFFLEUR_DIR is empty', async ($, on) => {
   const { files } = host(on, {
     env: { SOUFFLEUR_DIR: '', HOME: '/home/me/', CLAUDE_CODE_ENTRYPOINT: 'cli' },
@@ -219,11 +446,12 @@ test('config directory: HOME when SOUFFLEUR_DIR is empty', async ($, on) => {
   expect(files.has('/home/me/.claude/souffleur/state/compose/sess-1.json')).toBe(true)
 })
 
-test('config directory: neither SOUFFLEUR_DIR nor HOME passes through and writes nothing', async ($, on) => {
-  const { files } = host(on, { env: { CLAUDE_CODE_ENTRYPOINT: 'cli' }, files: { '/.claude/souffleur/prompt.md': BODY } })
+test('config directory: a relative SOUFFLEUR_DIR and no HOME pass through and write nothing', async ($, on) => {
+  const { files } = host(on, { env: { SOUFFLEUR_DIR: 'souf', CLAUDE_CODE_ENTRYPOINT: 'cli' }, files: { 'souf/prompt.md': BODY } })
   const { sections } = await $.prompt.compose(facts(['terminal']))
   expect(ids(sections)).toEqual(UNTOUCHED)
-  expect([...files.keys()]).toEqual(['/.claude/souffleur/prompt.md'])
+  expect([...files.keys()]).toEqual(['souf/prompt.md'])
+  expect(await run($, 'status')).toContain('SOUFFLEUR_DIR is not an absolute path and HOME is not set')
 })
 
 // ---- Layouts and the compose record -----------------------------------------------------------
@@ -231,8 +459,7 @@ test('config directory: neither SOUFFLEUR_DIR nor HOME passes through and writes
 const LAYOUTS: { name: string; engine: Section[]; layout: string; kept: string[] }[] = [
   { name: 'lean', engine: LEAN, layout: 'lean', kept: SWAPPED },
   { name: 'full', engine: FULL, layout: 'full', kept: ['souffleur:body', 'memory', 'env_info_simple'] },
-  { name: 'bare', engine: BARE, layout: 'bare', kept: ['souffleur:body'] },
-  { name: 'unknown', engine: STRANGE, layout: 'unknown', kept: ['souffleur:body', 'memory', 'env_info_simple'] },
+  { name: 'unknown', engine: STRANGE, layout: 'unknown', kept: ['opening', 'souffleur:body', 'memory', 'env_info_simple'] },
 ]
 
 for (const l of LAYOUTS) {
@@ -248,10 +475,10 @@ for (const l of LAYOUTS) {
   })
 }
 
-test('layoutOf prefers lean_body, then intro, then bare', () => {
+test('layoutOf prefers lean_body, then intro', () => {
   expect(layoutOf(['intro', 'lean_body'])).toBe('lean')
   expect(layoutOf(['bare', 'intro'])).toBe('full')
-  expect(layoutOf(['bare'])).toBe('bare')
+  expect(layoutOf(['bare'])).toBe('unknown')
   expect(layoutOf([])).toBe('unknown')
 })
 
@@ -261,15 +488,17 @@ test('compose record: what compose saw and did, under the session id', async ($,
     files: { [`${DIR}/prompt.md`]: BODY },
     session: 'abc_DEF-123',
   })
-  await $.prompt.compose(facts(['desktop'], ['lean', 'skills']))
+  await $.prompt.compose(facts(['desktop'], ['lean', 'print', 'skills']))
   expect(record(files, 'abc_DEF-123')).toEqual({
     v: 1,
     at: '2026-12-14T05:00:00.000Z',
     entrypoint: 'claude-desktop',
     surfaces: ['desktop'],
-    traits: ['lean', 'skills'],
+    traits: ['lean', 'print', 'skills'],
     model: 'claude-test',
     sections: UNTOUCHED,
+    dropped: ['lean_body'],
+    pluginSections: ['other:shared-note', 'other:tail'],
     layout: 'lean',
     swapped: true,
     why: 'ok',
@@ -282,6 +511,51 @@ test('compose record: written again only when what compose saw changes', async (
   await $.prompt.compose(facts(['terminal']))
   await $.prompt.compose(facts(['terminal'], ['lean', 'skills']))
   expect(writes()).toBe(2)
+})
+
+// Findings mod#5 and contract#9: the hook and other sessions prune the newest 200 records.
+test('compose record: a pruned record is written again at the next compose', async ($, on) => {
+  const { files, writes } = host(on, { files: { [`${DIR}/prompt.md`]: BODY } })
+  await $.prompt.compose(facts(['terminal']))
+  files.delete(`${DIR}/state/compose/sess-1.json`)
+  await $.prompt.compose(facts(['terminal']))
+  expect(record(files).why).toBe('ok')
+  expect(writes()).toBe(2)
+})
+
+test('status after the record was pruned in a session that composed: says pruned, not "not composed yet"', async ($, on) => {
+  const { files } = host(on, { files: { [`${DIR}/prompt.md`]: BODY }, turns: 3 })
+  await $.prompt.compose(facts(['terminal']))
+  files.delete(`${DIR}/state/compose/sess-1.json`)
+  const out = await run($, 'status')
+  expect(out).not.toContain('not composed yet')
+  expect(out).toContain('Prompt: composed, but the record was pruned since')
+})
+
+test('status when the record could not be written says why', async ($, on) => {
+  host(on, { files: { [`${DIR}/prompt.md`]: BODY }, writeFails: 'EROFS: read-only file system' })
+  await $.prompt.compose(facts(['terminal']))
+  const out = await run($, 'status')
+  expect(out).toContain('Prompt: composed, but the record could not be written (')
+  expect(out).toContain('EROFS: read-only file system)')
+})
+
+// Finding mod#4: renders the session never sends leave its record alone.
+test('compose record: a teammate render after the lead swapped leaves the record of the lead', async ($, on) => {
+  const { files } = host(on, { files: { [`${DIR}/prompt.md`]: BODY } })
+  await $.prompt.compose(facts(['terminal']))
+  await $.prompt.compose(facts(['terminal'], ['lean', 'teammate']))
+  expect(record(files).why).toBe('ok')
+  expect(await run($, 'status')).toContain('Prompt: swapped in')
+})
+
+test('compose record: a /context render (analysis) leaves the record, and is still swapped', async ($, on) => {
+  const { files } = host(on, { files: { [`${DIR}/prompt.md`]: BODY } })
+  await $.prompt.compose(facts(['terminal']))
+  const before = files.get(`${DIR}/state/compose/sess-1.json`)
+  const { sections } = await $.prompt.compose(facts(['terminal'], ['lean', 'analysis']))
+  expect(ids(sections)).toEqual(SWAPPED)
+  expect(files.get(`${DIR}/state/compose/sess-1.json`)).toBe(before)
 })
 
 test('compose record: a session id that is not a plain name writes no record', async ($, on) => {
@@ -305,6 +579,18 @@ test('/souffleur off on a read-only config directory says it is still on', async
   expect(out).toContain('EROFS: read-only file system')
 })
 
+// Finding mod#8: a second persona body from another mod rides along, and status says so.
+test('the body of another mod is kept, recorded and flagged by status', async ($, on) => {
+  const engine = [sec('lean_body', 'shared'), { id: 'sp-swap:body', text: 'OLD PERSONA', scope: 'session' as const }, sec('memory'), sec('env_info_simple')]
+  const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(['souffleur:body', 'sp-swap:body', 'memory', 'env_info_simple'])
+  expect(record(files).pluginSections).toEqual(['sp-swap:body'])
+  const out = await run($, 'status')
+  expect(out).toContain('Sections other plugins added, sent with it: sp-swap:body')
+  expect(out).toContain("Warning: sp-swap:body looks like another mod's prompt body, so two bodies go out")
+})
+
 // ---- session.start ------------------------------------------------------------------------------
 
 test('session.start registers /souffleur', async ($, on) => {
@@ -324,16 +610,15 @@ test('session.start still registers /souffleur when old records cannot be pruned
   expect(files.size).toBeGreaterThanOrEqual(200)
 })
 
-test('staleRecords lists the records past the newest few, and only .json files', () => {
+test('staleRecords lists the records past the newest few, only .json files, never the spared one', () => {
   const entry = (name: string, mtimeMs: number, kind: 'file' | 'dir' = 'file') => ({ name, kind, size: 1, mtimeMs, isLink: false })
   const entries = [entry('a.json', 3), entry('b.json', 1), entry('c.json', 2), entry('d.tmp', 0), entry('e.json', 0, 'dir')]
   expect(staleRecords(entries, 2)).toEqual(['b.json'])
   expect(staleRecords(entries, 5)).toEqual([])
+  expect(staleRecords(entries, 1, 'b.json')).toEqual(['c.json'])
 })
 
 // ---- /souffleur subcommands ----------------------------------------------------------------------
-
-const run = async ($: any, args: string) => (await $.command.run({ command: 'souffleur', args })).text as string
 
 test('parseCommand: case and spacing do not matter; empty means status', () => {
   expect(parseCommand('')).toBe('status')
@@ -367,13 +652,33 @@ test('/souffleur on where the mod cannot delete files: says which file to delete
   const { files } = host(on, { files: { [`${DIR}/off`]: '' } })
   const out = await run($, 'on')
   expect(out).toContain('souffleur is still off')
+  expect(out).toContain('cannot delete files from a mod')
   expect(out).toContain("rm '/cfg/off'")
   expect(files.has(`${DIR}/off`)).toBe(true)
 })
 
 test('/souffleur desktop on writes consent', async ($, on) => {
   const { files } = host(on)
-  expect(await run($, 'desktop on')).toContain('Desktop: opted in')
+  const out = await run($, 'desktop on')
+  expect(out).toContain('Desktop: opted in')
+  expect(out).not.toContain('waits until /souffleur on')
+  expect(files.has(`${DIR}/consent`)).toBe(true)
+})
+
+// Finding contract#1: the hook installs nothing while off exists.
+test('/souffleur desktop on while off: says the install waits for /souffleur on', async ($, on) => {
+  host(on, { files: { [`${DIR}/off`]: '' } })
+  expect(await run($, 'desktop on')).toContain('souffleur is off (/cfg/off exists), so the install waits until /souffleur on.')
+})
+
+test('/souffleur desktop on where the mod cannot delete files: names the heal files to delete', async ($, on) => {
+  const { files } = host(on, {
+    files: { [`${DIR}/state/heal/2.1.345-e2e7c90ab5e3.json`]: '{}', [`${DIR}/state/heal/2.1.344-aaaaaaaaaaaa.json`]: '{}' },
+  })
+  const out = await run($, 'desktop on')
+  expect(out).toContain('Desktop: opted in')
+  expect(out).toContain('The hook had stopped retrying 2 Desktop versions, and this version of Claude Code cannot delete files from a mod')
+  expect(out).toContain("rm '/cfg/state/heal/2.1.345-e2e7c90ab5e3.json' '/cfg/state/heal/2.1.344-aaaaaaaaaaaa.json'")
   expect(files.has(`${DIR}/consent`)).toBe(true)
 })
 
@@ -387,8 +692,17 @@ test('/souffleur desktop on with a pending uninstall the mod cannot delete: no c
 
 test('/souffleur desktop off writes uninstall', async ($, on) => {
   const { files } = host(on)
-  expect(await run($, 'desktop off')).toContain('Desktop: opted out')
+  const out = await run($, 'desktop off')
+  expect(out).toContain('Desktop: opted out')
+  expect(out).not.toContain('souffleur is off')
   expect(files.has(`${DIR}/uninstall`)).toBe(true)
+})
+
+test('/souffleur desktop off while off: says the restore still happens', async ($, on) => {
+  host(on, { files: { [`${DIR}/off`]: '' } })
+  const out = await run($, 'desktop off')
+  expect(out).toContain('restores its CLI')
+  expect(out).toContain('souffleur is off, which does not hold the restore back.')
 })
 
 test('/souffleur desktop off where consent cannot be deleted: says the shim would come back', async ($, on) => {
@@ -401,7 +715,7 @@ test('/souffleur desktop off where consent cannot be deleted: says the shim woul
 
 test('/souffleur with no config directory says so', async ($, on) => {
   host(on, { env: {} })
-  expect(await run($, 'off')).toContain('neither SOUFFLEUR_DIR nor HOME is set')
+  expect(await run($, 'off')).toContain('SOUFFLEUR_DIR is not an absolute path and HOME is not set')
 })
 
 // The switches again, on a Claude Code whose mods can delete files ($.fs.remove, 2.1.345 on).
@@ -414,6 +728,11 @@ const fakeHost = (initial: string[]) => {
       write: async (p: string) => void files.add(p),
       remove: async (p: string) => {
         if (!files.delete(p)) throw new Error(`ENOENT: ${p}`)
+      },
+      list: async (dir: string) => {
+        const names = [...files].filter(p => p.startsWith(`${dir}/`)).map(p => p.slice(dir.length + 1))
+        if (names.length === 0) throw new Error(`ENOENT: ${dir}`)
+        return names.map(name => ({ name, kind: 'file', size: 2, mtimeMs: 0, isLink: false }))
       },
     },
   }
@@ -440,6 +759,13 @@ test('desktop on clears a pending uninstall first, where the mod can delete file
   expect([...files]).toEqual(['/cfg/consent'])
 })
 
+test('desktop on clears the heal state, so a version the hook gave up on is tried again', async () => {
+  const { api, files } = fakeHost(['/cfg/state/heal/2.1.345-e2e7c90ab5e3.json', '/cfg/state/heal/notes.txt'])
+  const out = await desktopOn(api, DIR)
+  expect(out).not.toContain('stopped retrying')
+  expect([...files].sort()).toEqual(['/cfg/consent', '/cfg/state/heal/notes.txt'])
+})
+
 test('desktop off removes consent, where the mod can delete files', async () => {
   const { api, files } = fakeHost(['/cfg/consent'])
   expect(await desktopOff(api, DIR)).toContain('Desktop: opted out')
@@ -458,30 +784,17 @@ test('a removal that fails for another reason names it', async () => {
 
 // ---- /souffleur status ----------------------------------------------------------------------------
 
-const REPORT = {
-  v: 1,
-  at: '2026-12-14T05:00:00Z',
-  build: '0.1.0+3c91ecc',
-  source: 'startup',
-  surface: 'desktop',
-  cli: '/x/claude-code/2.1.345/e2e7c90ab5e3/claude.app/Contents/MacOS/claude.real',
-  key: '2.1.345-e2e7c90ab5e3',
-  marker: { present: true, valid: true, build: '0.1.0+3c91ecc', mode: 'rewrite', why: 'ok' },
-  action: 'none',
-  step: '',
-  error: '',
-  ms: 12,
-}
-
 const composed = (over: Record<string, unknown> = {}) =>
   JSON.stringify({
     v: 1,
     at: '2026-12-14T05:00:00.000Z',
     entrypoint: 'claude-desktop',
     surfaces: ['desktop'],
-    traits: ['lean'],
+    traits: ['lean', 'print'],
     model: 'claude-test',
     sections: UNTOUCHED,
+    dropped: ['lean_body'],
+    pluginSections: [],
     layout: 'lean',
     swapped: true,
     why: 'ok',
@@ -496,7 +809,7 @@ test('status with both reports and shim log lines', async ($, on) => {
       [`${DIR}/append.md`]: 'Desktop note.\n',
       [`${DIR}/consent`]: '',
       [`${DIR}/state/compose/sess-1.json`]: composed(),
-      [`${DIR}/state/sessions/sess-1.json`]: JSON.stringify(REPORT),
+      ...reportFile(),
       [`${DIR}/log/shim.log`]: log,
     },
   })
@@ -505,18 +818,35 @@ test('status with both reports and shim log lines', async ($, on) => {
   expect(out).toContain('Switch: on')
   expect(out).toContain(`prompt.md: ${BODY.length} characters`)
   expect(out).toContain('append.md: 14 characters, replacing the block Desktop appends')
+  expect(out).not.toContain('drop-sections')
   expect(out).toContain('Desktop: opted in')
   expect(out).toContain('This session: sess-1')
   expect(out).toContain('Prompt: swapped in; layout lean, model claude-test')
+  expect(out).not.toContain('Sections other plugins added')
   expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: nothing to do')
   expect(out).toContain('Shim: build 0.1.0+3c91ecc, mode rewrite (ok)')
+  expect(out).not.toContain('another config directory')
   expect(out).toContain('Shim log (/cfg/log/shim.log), newest lines:\n  line 3\n  line 4\n  line 5\n  line 6\n  line 7')
   expect(out).not.toContain('line 2')
+})
+
+test('status reads only the end of a long shim log', async ($, on) => {
+  const log = Array.from({ length: 20000 }, (_, i) => `line ${i}`).join('\n') + '\n'
+  const { reads } = host(on, { files: { [`${DIR}/log/shim.log`]: log } })
+  const out = await run($, 'status')
+  expect(out).toContain('  line 19999')
+  const read = reads.find(r => r.path === `${DIR}/log/shim.log`)
+  expect(read?.offset).toBe(bytes(log) - (64 << 10))
 })
 
 test('status is the default subcommand', async ($, on) => {
   host(on)
   expect(await run($, '')).toContain('This session: sess-1')
+})
+
+test('status lists drop-sections when there is one', async ($, on) => {
+  host(on, { files: { [`${DIR}/drop-sections`]: '# mine\npronouns\ncommunication\n' } })
+  expect(await run($, 'status')).toContain('drop-sections: pronouns, communication')
 })
 
 test('status without any report: compose never ran although /souffleur did', async ($, on) => {
@@ -561,6 +891,21 @@ test('status after /clear, before the new id has composed: not composed yet', as
   expect(out).toContain('Prompt: not composed yet')
 })
 
+test('status: a report missing because 200 newer sessions pushed it out says pruned', async ($, on) => {
+  const reports: Files = {}
+  for (let i = 0; i < 200; i++) reports[`${DIR}/state/sessions/s${i}.json`] = '{}'
+  host(on, { files: reports, mtime: () => NOW })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const out = await run($, 'status')
+  expect(out).toContain('Hook: the report for this session was pruned')
+  expect(out).not.toContain('did not run')
+})
+
+test('status: a missing report among fewer than 200 means the hook did not run', async ($, on) => {
+  host(on, { files: { [`${DIR}/state/sessions/other.json`]: '{}' } })
+  expect(await run($, 'status')).toContain('The SessionStart hook did not run')
+})
+
 test('status warns about an unknown layout', async ($, on) => {
   host(on, { files: { [`${DIR}/state/compose/sess-1.json`]: composed({ layout: 'unknown', sections: ['opening', 'memory'] }) } })
   const out = await run($, 'status')
@@ -574,26 +919,38 @@ test('status explains a pass-through session', async ($, on) => {
   expect(await run($, 'status')).toContain('Prompt: not swapped: -p runs and Agent SDK sessions bring their own system prompt (entrypoint sdk-cli)')
 })
 
+test('status explains a claude -p inside a Desktop session, and a Desktop session without a report', async ($, on) => {
+  host(on, { files: { [`${DIR}/state/compose/sess-1.json`]: composed({ swapped: false, why: 'headless', surfaces: [] }) } })
+  expect(await run($, 'status')).toContain("this session's hook report says its CLI is not the Desktop app's: a claude -p started inside a Desktop session")
+})
+
+test('status explains a Desktop session whose report is missing', async ($, on) => {
+  host(on, { files: { [`${DIR}/state/compose/sess-1.json`]: composed({ swapped: false, why: 'no-report', surfaces: [] }) } })
+  expect(await run($, 'status')).toContain('Prompt: not swapped: this Desktop build composes without surfaces')
+})
+
 test('status shows where a Desktop install failed', async ($, on) => {
-  const failed = { ...REPORT, action: 'failed', step: 'seal', error: 'codesign: exit 1', marker: { present: false, valid: false } }
-  host(on, { files: { [`${DIR}/state/sessions/sess-1.json`]: JSON.stringify(failed) } })
+  host(on, { files: reportFile({ action: 'failed', step: 'seal', error: 'codesign: exit 1', marker: { present: false, state: 'none', valid: false } }) })
   const out = await run($, 'status')
   expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: failed at seal: codesign: exit 1')
   expect(out).toContain('Shim: not in use for this session')
 })
 
 test('status tells an opted-out Desktop session how to opt in', async ($, on) => {
-  const report = { ...REPORT, action: 'no-consent', marker: { present: false, valid: false } }
-  host(on, { files: { [`${DIR}/state/sessions/sess-1.json`]: JSON.stringify(report) } })
+  host(on, { files: reportFile({ action: 'no-consent', marker: { present: false, state: 'none', valid: false } }) })
   expect(await run($, 'status')).toContain('/souffleur desktop on opts in')
 })
 
 test('status for a terminal session', async ($, on) => {
-  const report = { ...REPORT, surface: 'other', cli: '/usr/local/bin/claude', key: '', marker: { present: false, valid: false } }
-  host(on, { files: { [`${DIR}/state/sessions/sess-1.json`]: JSON.stringify(report) } })
+  host(on, { files: reportFile({ surface: 'other', cli: '/usr/local/bin/claude', key: '', marker: { present: false, state: 'none', valid: false } }) })
   const out = await run($, 'status')
   expect(out).toContain("Hook: ran; this CLI is not the Desktop app's, so there is nothing to install")
   expect(out).not.toContain('Shim:')
+})
+
+test('status for an SSH host without the shim says to install it there', async ($, on) => {
+  host(on, { files: reportFile({ surface: 'ssh', key: 'claude-2.1.345', marker: { present: false, state: 'none', valid: false } }) })
+  expect(await run($, 'status')).toContain('Hook: Desktop over SSH CLI claude-2.1.345: the shim is not installed on this host; run `souffleur install` there')
 })
 
 test('status: a half-written record is reported, not fatal', async ($, on) => {
@@ -601,11 +958,25 @@ test('status: a half-written record is reported, not fatal', async ($, on) => {
   expect(await run($, 'status')).toContain('Hook: the report could not be read')
 })
 
-test('status with off set and an uninstall pending', async ($, on) => {
-  host(on, { files: { [`${DIR}/off`]: '', [`${DIR}/uninstall`]: '', [`${DIR}/consent`]: '' } })
+// Finding contract#1: while off exists the hook writes action off and still restores.
+test('status with off set and an uninstall pending: the restore still happens', async ($, on) => {
+  host(on, {
+    files: {
+      [`${DIR}/off`]: '',
+      [`${DIR}/uninstall`]: '',
+      ...reportFile({ action: 'off', marker: { present: false, state: 'none', valid: false } }),
+    },
+  })
   const out = await run($, 'status')
   expect(out).toContain('Switch: off; /cfg/off exists, /souffleur on removes it')
-  expect(out).toContain('Desktop: opting out')
+  expect(out).toContain('Desktop: opting out; the next session from each installed Desktop version restores its CLI, even while souffleur is off')
+  expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: souffleur is off, so the hook installs and upgrades nothing')
+  expect(out).not.toContain('did not run')
+})
+
+test('status with consent while off: the install waits', async ($, on) => {
+  host(on, { files: { [`${DIR}/off`]: '', [`${DIR}/consent`]: '' } })
+  expect(await run($, 'status')).toContain('Desktop: opted in; the install waits until /souffleur on')
 })
 
 const baseFacts: StatusFacts = {
@@ -614,32 +985,116 @@ const baseFacts: StatusFacts = {
   off: false,
   prompt: { state: 'ok', text: 'x' },
   append: { state: 'missing' },
+  drop: { state: 'missing' },
   consent: false,
   uninstall: false,
   session: 'sess-1',
   skipped: true,
+  recordWrite: undefined,
   compose: { state: 'missing' },
   report: { state: 'missing' },
+  reportPruned: false,
   shimLog: [],
 }
+
+const withReport = (over: Record<string, unknown>) => ({ ...baseFacts, report: { state: 'ok' as const, value: { ...REPORT, ...over } } })
 
 test('formatStatus: build header, blank and unreadable files', () => {
   const out = formatStatus({
     ...baseFacts,
     prompt: { state: 'unreadable', error: 'EACCES' },
     append: { state: 'ok', text: '  \n' },
+    drop: { state: 'unreadable', error: 'not a regular file' },
   })
   expect(out.split('\n')[0]).toBe('souffleur 0.1.0+3c91ecc')
   expect(out).toContain('prompt.md: unreadable (EACCES)')
   expect(out).toContain('append.md: only whitespace, so the block Desktop appends is removed')
+  expect(out).toContain('drop-sections: unreadable (not a regular file), so only the body is dropped')
 })
 
+// Finding contract#4: the marker states in words.
 test('formatStatus: an inherited marker, and a shim older than the plugin', () => {
-  const report = (marker: object) => ({ state: 'ok' as const, value: { ...REPORT, marker } })
-  expect(formatStatus({ ...baseFacts, report: report({ present: true, valid: false, build: 'x' }) })).toContain('a marker was inherited')
-  expect(formatStatus({ ...baseFacts, report: report({ ...REPORT.marker, build: '0.0.9+aaaaaaa' }) })).toContain(
+  expect(formatStatus(withReport({ marker: { present: true, state: 'inherited', valid: false, build: 'x' } }))).toContain(
+    "Shim: not in use; the marker in this CLI's environment was inherited from the process that started it",
+  )
+  expect(formatStatus(withReport({ marker: { ...REPORT.marker, build: '0.0.9+aaaaaaa' } }))).toContain(
     'Shim: build 0.0.9+aaaaaaa, mode rewrite (ok); the plugin is at 0.1.0+3c91ecc',
   )
+})
+
+test('formatStatus: a newer shim with an unknown marker protocol is not called inherited, and the error shows', () => {
+  // As the hook writes it: the protocol number is in the error, not in the marker.
+  const out = formatStatus(
+    withReport({
+      marker: { present: true, state: 'unknown-protocol', valid: false, pid: 4242, build: '9.0.0+fffffff', mode: 'rewrite', why: 'ok', sameDir: false },
+      error: 'the shim speaks marker protocol v=2; this build understands v=1 and leaves it alone (update the plugin)',
+    }),
+  )
+  expect(out).not.toContain('inherited')
+  expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: left alone\n  the shim speaks marker protocol v=2;')
+  expect(out).toContain('Shim: a newer shim with a marker protocol this build does not know runs this session, and souffleur leaves it alone; update the plugin')
+  // A report that carries the number names it on the shim line too.
+  expect(formatStatus(withReport({ marker: { present: true, state: 'unknown-protocol', v: 3 } }))).toContain('a newer shim with marker protocol v=3 runs')
+})
+
+test('formatStatus: a newer shim with a newer config schema', () => {
+  const out = formatStatus(withReport({ marker: { present: true, state: 'newer-schema', valid: false, schema: 2 } }))
+  expect(out).toContain('Shim: a newer shim that understands a newer config schema (2) runs this session')
+})
+
+test('formatStatus: a report from before marker states falls back on present and valid', () => {
+  expect(formatStatus(withReport({ marker: { present: true, valid: false } }))).toContain('was inherited')
+  expect(formatStatus(withReport({ marker: { present: true, valid: true, build: '0.1.0+3c91ecc', mode: 'rewrite', why: 'ok' } }))).toContain(
+    'Shim: build 0.1.0+3c91ecc',
+  )
+})
+
+test('formatStatus: the shim reads another config directory', () => {
+  expect(formatStatus(withReport({ marker: { ...REPORT.marker, sameDir: false } }))).toContain(
+    'Shim: build 0.1.0+3c91ecc, mode rewrite (ok); it reads another config directory than this session (SOUFFLEUR_DIR reaches it only from the environment Desktop starts with)',
+  )
+})
+
+// Finding contract#5: the error shows whatever the action, prefixed with its step.
+test('formatStatus: gave-up shows the error that names the file to delete', () => {
+  const out = formatStatus(
+    withReport({
+      marker: { present: false, state: 'none', valid: false },
+      action: 'gave-up',
+      step: 'give-up-rule',
+      error: 'something keeps undoing the install (delete /cfg/state/heal/2.1.345-e2e7c90ab5e3.json to try again)',
+    }),
+  )
+  expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: stopped trying to install into this Desktop version')
+  expect(out).toContain('  give-up-rule: something keeps undoing the install (delete /cfg/state/heal/2.1.345-e2e7c90ab5e3.json to try again)')
+})
+
+test('formatStatus: an error with action none or uninstalled shows too', () => {
+  expect(formatStatus(withReport({ error: 'the schema file says 3; this build understands 1' }))).toContain(
+    'nothing to do\n  the schema file says 3; this build understands 1',
+  )
+  expect(formatStatus(withReport({ action: 'uninstalled', step: 'remove-uninstall-file', error: 'EACCES' }))).toContain(
+    'restored the CLI of this Desktop version\n  remove-uninstall-file: EACCES',
+  )
+})
+
+test('formatStatus: installing means the hook was stopped mid-install', () => {
+  expect(formatStatus(withReport({ action: 'installing', step: 'backup' }))).toContain('the hook was stopped mid-install')
+})
+
+// Finding contract#6: a failure before the CLI was classified is a failure.
+test('formatStatus: a hook that failed before it classified the CLI says where it failed', () => {
+  const out = formatStatus(
+    withReport({ surface: '', cli: '', key: '', marker: { present: false, valid: false }, action: 'failed', step: 'find-cli', error: 'pid 498: /bin/ps: no answer within 2s' }),
+  )
+  expect(out).not.toContain("this CLI is not the Desktop app's")
+  expect(out).toContain('Hook: failed at find-cli: pid 498: /bin/ps: no answer within 2s')
+})
+
+test('formatStatus: a report without a surface that did not fail still says what the hook did', () => {
+  const out = formatStatus(withReport({ surface: '', cli: '', key: '', marker: { present: false, valid: false }, action: 'off' }))
+  expect(out).toContain('Hook: souffleur is off, so the hook installs and upgrades nothing')
+  expect(out).not.toContain('Shim:')
 })
 
 test('formatStatus: no usable session id', () => {
