@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GOTOOLCHAIN: local
+      GOTELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@v7
+      - id: go
+        run: echo "version=$(cat scripts/go-version)" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          # Standard library only: there is no go.sum to key a cache on.
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: launch.sh
+        run: sh scripts/test-launch.sh
+
+  package:
+    name: Cross-build and package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # build.sh names the newest commit that changed the Go code.
+          fetch-depth: 0
+      - id: go
+        run: echo "version=$(cat scripts/go-version)" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - run: sh scripts/build.sh
+      - run: sh scripts/package.sh
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck plugin/launch.sh scripts/*.sh

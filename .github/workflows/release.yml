@@ -1,0 +1,79 @@
+name: Release
+
+# On a version tag: rebuild the plugin zip from the tagged commit, fail unless its sha256 is the
+# one scripts/release.sh wrote into .claude-plugin/marketplace.json (which proves the zip people
+# install can be rebuilt from the source), then attach it to the GitHub release for the tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The same OS as the machine scripts/release.sh normally runs on, so zip and the Go
+    # toolchain write the same bytes.
+    runs-on: macos-latest
+    env:
+      GOTOOLCHAIN: local
+      GOTELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # build.sh names the newest commit that changed the Go code.
+          fetch-depth: 0
+      - id: go
+        run: echo "version=$(cat scripts/go-version)" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Check versions
+        id: v
+        run: |
+          tag=${GITHUB_REF_NAME}
+          version=${tag#v}
+          manifest=$(jq -r .version plugin/.claude-plugin/plugin.json)
+          entry=$(jq -r '.plugins[] | select(.name == "souffleur") | .version' .claude-plugin/marketplace.json)
+          url=$(jq -r '.plugins[] | select(.name == "souffleur") | .source.url' .claude-plugin/marketplace.json)
+          want=https://github.com/${GITHUB_REPOSITORY}/releases/download/$tag/souffleur-$version.zip
+          fail=0
+          [ "$manifest" = "$version" ] || { echo "::error::plugin.json says $manifest, the tag says $version"; fail=1; }
+          [ "$entry" = "$version" ] || { echo "::error::marketplace.json says $entry, the tag says $version"; fail=1; }
+          [ "$url" = "$want" ] || { echo "::error::marketplace.json points at $url, not $want"; fail=1; }
+          [ "$fail" = 0 ] || exit 1
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      - name: Build and package
+        run: |
+          SOUFFLEUR_RELEASE=1 sh scripts/build.sh
+          sh scripts/package.sh
+
+      - name: Compare with marketplace.json
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          zip=build/souffleur-$VERSION.zip
+          got=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+          want=$(jq -r '.plugins[] | select(.name == "souffleur") | .source.sha256' .claude-plugin/marketplace.json)
+          echo "rebuilt:          $got"
+          echo "marketplace.json: $want"
+          if [ "$got" != "$want" ]; then
+            echo "::error::The zip rebuilt from this tag does not match the sha256 in marketplace.json. Run scripts/release.sh on a clean checkout with the Go version in scripts/go-version, commit, and tag again."
+            exit 1
+          fi
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          zip=build/souffleur-$VERSION.zip
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$zip" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          fi
