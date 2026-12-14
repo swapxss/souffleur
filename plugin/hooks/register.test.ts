@@ -291,7 +291,7 @@ test('isEngineId: bare names and known names with a suffix belong to the engine,
   expect(isEngineId('a_new_engine_section')).toBe(true)
   expect(isEngineId('memory:L')).toBe(true)
   expect(isEngineId('lean_body:x')).toBe(true)
-  expect(isEngineId('sp-swap:body')).toBe(false)
+  expect(isEngineId('other-mod:body')).toBe(false)
   expect(isEngineId('other:tail')).toBe(false)
   for (const id of ['lean_body', 'intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone', 'bg-session', 'focus_mode', 'brief', 'session_guidance']) {
     expect(ENGINE_IDS.has(id)).toBe(true)
@@ -581,14 +581,14 @@ test('/souffleur off on a read-only config directory says it is still on', async
 
 // Finding mod#8: a second persona body from another mod rides along, and status says so.
 test('the body of another mod is kept, recorded and flagged by status', async ($, on) => {
-  const engine = [sec('lean_body', 'shared'), { id: 'sp-swap:body', text: 'OLD PERSONA', scope: 'session' as const }, sec('memory'), sec('env_info_simple')]
+  const engine = [sec('lean_body', 'shared'), { id: 'other-mod:body', text: 'OLD PERSONA', scope: 'session' as const }, sec('memory'), sec('env_info_simple')]
   const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY } })
   const { sections } = await $.prompt.compose(facts(['terminal']))
-  expect(ids(sections)).toEqual(['souffleur:body', 'sp-swap:body', 'memory', 'env_info_simple'])
-  expect(record(files).pluginSections).toEqual(['sp-swap:body'])
+  expect(ids(sections)).toEqual(['souffleur:body', 'other-mod:body', 'memory', 'env_info_simple'])
+  expect(record(files).pluginSections).toEqual(['other-mod:body'])
   const out = await run($, 'status')
-  expect(out).toContain('Sections other plugins added, sent with it: sp-swap:body')
-  expect(out).toContain("Warning: sp-swap:body looks like another mod's prompt body, so two bodies go out")
+  expect(out).toContain('Sections other plugins added, sent with it: other-mod:body')
+  expect(out).toContain("Warning: other-mod:body looks like another mod's prompt body, so two bodies go out")
 })
 
 // ---- session.start ------------------------------------------------------------------------------
