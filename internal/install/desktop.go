@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
+	"github.com/swapxss/souffleur--claude-code-prompt/internal/config"
 )
 
 // The macOS layout: the real CLI re-signed as claude.real, the shim in its place, the
@@ -16,40 +18,49 @@ import (
 
 func installDesktop(r *run, self string) (action, layout string, err error) {
 	t := r.t
-	rec, ok, adopted := t.installed()
-	switch {
-	case ok && rec.Build == build.Version && isRegular(t.realPath()):
-		r.printf("  %-12s build %s is already installed\n", "check", rec.Build)
-		return actionNone, rec.Layout, nil
-	case ok:
-		r.op = "upgrade"
-		return actionUpgraded, rec.Layout, upgradeDesktop(r, self, rec.Layout, rec.Original.SHA256)
-	case adopted && hasBackup(t.Key):
-		// An install of ours stopped between staging claude.real and writing its record (a
-		// crash, or the hook's time limit). Undo it from its backup and start again.
-		err := r.seq(step{"recover", func() (string, error) {
-			d, err := restoreDesktop(t)
-			return "an unfinished install was found; " + d, err
-		}})
-		if err != nil {
-			return "", "", err
+	f := t.inspect()
+	switch f.state {
+	case stateInstalled:
+		if f.rec.Build == build.Version {
+			r.printf("  %-12s build %s is already installed\n", "check", f.rec.Build)
+			return actionNone, f.rec.Layout, nil
 		}
-	case adopted:
 		r.op = "upgrade"
-		return actionUpgraded, LayoutResignAdopted, upgradeDesktop(r, self, LayoutResignAdopted, "")
+		return actionUpgraded, f.rec.Layout, upgradeDesktop(r, self, f.rec, false)
+	case stateBroken:
+		return "", f.rec.Layout, r.seq(step{"check", func() (string, error) { return "", brokenError(t, f) }})
 	}
-	return actionInstalled, LayoutResign, freshDesktop(r, self)
+	bs := verifiedBackups(t, f.rec)
+	if f.state == stateAdopted && bs.ok == nil {
+		// An earlier tool with the same layout. Its shim is replaced; its configuration is
+		// not carried over. (With a verified backup, it is an install of ours that stopped
+		// between staging claude.real and writing its record: freshDesktop recovers it.)
+		r.op = "upgrade"
+		r.printf("  warning: %s was installed by an earlier tool. souffleur reads its own configuration in\n"+
+			"           %s, not that tool's: copy over what you still want (append.md, drop-servers,\n"+
+			"           subagent-append.md).\n", t.Key, config.Dir())
+		return actionUpgraded, LayoutResignAdopted, upgradeDesktop(r, self, Record{Layout: LayoutResignAdopted}, true)
+	}
+	return actionInstalled, LayoutResign, freshDesktop(r, self, f, bs)
 }
 
-// freshDesktop is steps 1 to 9.
-func freshDesktop(r *run, self string) error {
+// freshDesktop is steps 1 to 9, after recovering whatever an earlier run, Desktop or
+// another tool left.
+func freshDesktop(r *run, self string, f found, bs backups) error {
 	t := r.t
 	var sum, ent string
-	var m manifest
-	backedUp := false
+	var bk *backup // set once a verified backup is in place; rollback restores from it
 	defer func() { removeIfExists(ent) }()
 
-	err := r.seq(
+	// A verified backup of this key is Desktop's original. It is kept, and the bundle is put
+	// back to it first, so the check below looks at Desktop's bytes and not at what another
+	// tool re-signed.
+	kept, damaged, damage := bs.ok, bs.damaged, bs.damage
+	var steps []step
+	if f.state != stateClean || kept != nil {
+		steps = append(steps, step{"recover", func() (string, error) { return recoverDesktop(r, f, kept) }})
+	}
+	steps = append(steps,
 		step{"check", func() (string, error) {
 			if err := checkSelf(self); err != nil {
 				return "", err
@@ -59,63 +70,147 @@ func freshDesktop(r *run, self string) error {
 				return "", err
 			}
 			d, err := checkOriginal(t, "Mach-O")
-			return left + d, err
-		}},
-		step{"backup", func() (string, error) {
-			var err error
-			if m, err = createBackup(t.Key, t.App); err != nil {
+			if err != nil {
 				return "", err
 			}
-			backedUp = true
-			if sum = m.sha256Of("Contents/MacOS/claude"); sum == "" {
-				return "", fmt.Errorf("the manifest has no Contents/MacOS/claude")
+			team, err := checkTeam(r.ctx, t)
+			return left + d + team, err
+		}},
+		step{"backup", func() (string, error) {
+			note := ""
+			if kept != nil {
+				bk = kept
+				note = fmt.Sprintf("kept the verified backup in %s (%d paths)", bk.dir, len(bk.m.Entries))
+			} else {
+				if damaged != nil {
+					note = fmt.Sprintf("replaced %s, which did not match its manifest (%v); ", damaged.dir, damage)
+				}
+				b, err := createBackup(r.ctx, t.Key, t.App)
+				if err != nil {
+					return "", err
+				}
+				bk = b
+				note += fmt.Sprintf("cloned claude.app to %s; %d paths match the manifest", bk.dir, len(bk.m.Entries))
 			}
-			return fmt.Sprintf("cloned claude.app to %s; %d paths match the manifest; claude has sha256 %s",
-				backupDir(t.Key), len(m.Entries), sum[:12]), nil
+			if sum = bk.m.sha256Of("Contents/MacOS/claude"); sum == "" {
+				return "", fmt.Errorf("the manifest in %s has no Contents/MacOS/claude", bk.dir)
+			}
+			return note + "; claude has sha256 " + sum[:12], nil
 		}},
 		step{"entitlements", func() (string, error) {
 			var n int
 			var err error
-			ent, n, err = extractEntitlements(t.Exe)
+			ent, n, err = extractEntitlements(r.ctx, t.Exe)
 			return fmt.Sprintf("%d entitlements from claude", n), err
 		}},
-		step{"stage-real", func() (string, error) { return stageReal(t, ent) }},
-		step{"stage-shim", func() (string, error) { return stageSignedShim(t, self, ent) }},
-		step{"preflight", func() (string, error) { return preflight(t.stagedPath()) }},
+		step{"stage-real", func() (string, error) { return stageReal(r.ctx, t, ent) }},
+		step{"stage-shim", func() (string, error) { return stageSignedShim(r.ctx, t, self, ent) }},
+		step{"preflight", func() (string, error) { return preflight(r.ctx, t.stagedPath()) }},
 		step{"swap", func() (string, error) { return swap(t) }},
-		step{"seal", func() (string, error) { return seal(t, ent) }},
-		step{"record", func() (string, error) { return record(t, newRecord(LayoutResign, sum)) }},
+		step{"seal", func() (string, error) { return seal(r.ctx, t, ent) }},
+		step{"record", func() (string, error) { return record(t, newRecord(LayoutResign, sum, bk.dir)) }},
 	)
-	if err == nil || failedAt(err) == "check" {
+	err := r.seq(steps...)
+	if err == nil || failedAt(err) == "recover" || failedAt(err) == "check" {
 		return err
 	}
-	return r.rolledBack(err, r.rollbackFresh(backedUp, m))
+	return r.rolledBack(err, r.rollbackFresh(bk))
+}
+
+// recoverDesktop puts the version directory back to a clean state before a fresh install:
+// the stale record goes, and the bundle is restored from a verified backup when there is
+// one; without one, claude is already the original-sized CLI and only claude.real goes.
+func recoverDesktop(r *run, f found, kept *backup) (string, error) {
+	t := r.t
+	var notes []string
+	switch {
+	case f.state == stateAdopted:
+		notes = append(notes, "an unfinished install was found (claude.real without a record)")
+	case f.state == statePutBack && f.hasRec:
+		notes = append(notes, "the original CLI is back under a stale record")
+	case f.state == statePutBack:
+		notes = append(notes, "claude.real is a leftover beside the original CLI")
+	}
+	if f.hasRec {
+		if err := removeIfExists(t.recordPath()); err != nil {
+			return "", err
+		}
+		notes = append(notes, "removed "+t.recordPath())
+	}
+	if kept != nil {
+		restored, removed, err := restoreTree(r.ctx, t.App, kept)
+		if err != nil {
+			return "", err
+		}
+		if restored+removed == 0 {
+			notes = append(notes, "the bundle matches the backup in "+kept.dir)
+		} else {
+			notes = append(notes, fmt.Sprintf("restored %d paths and removed %d from the backup in %s", restored, removed, kept.dir))
+		}
+	} else if f.real {
+		if err := removeIfExists(t.realPath()); err != nil {
+			return "", err
+		}
+		notes = append(notes, "removed the leftover claude.real")
+	}
+	return strings.Join(notes, "; "), nil
+}
+
+// checkTeam is the last part of step 1: Desktop's download is signed by its developer.
+func checkTeam(ctx context.Context, t Target) (string, error) {
+	if !requireTeamSignature {
+		return "", nil
+	}
+	team, err := teamIdentifier(ctx, t.Exe)
+	if err != nil {
+		return "", err
+	}
+	if team == "" {
+		return "", fmt.Errorf("%s is signed ad hoc, without a team identifier: it is not the copy Desktop downloaded "+
+			"(another tool re-signed it), so it cannot be backed up as the original. A Desktop update brings a signed copy", t.Exe)
+	}
+	return ", team " + team, nil
 }
 
 // rollbackFresh undoes a fresh install: the bundle goes back to the backup and the backup
 // is dropped. When the restore fails the backup stays, so uninstall can finish the job.
-func (r *run) rollbackFresh(backedUp bool, m manifest) error {
+func (r *run) rollbackFresh(bk *backup) error {
 	t := r.t
-	recErr := errors.Join(removeIfExists(t.recordPath()), removeIfExists(t.recordPath()+stagedSuffix))
-	if !backedUp {
-		// Nothing after the backup ran, so the bundle is untouched.
-		r.printf("  %-12s nothing to undo\n", "rollback")
-		return recErr
-	}
-	restored, removed, err := restoreTree(t.App, backupApp(t.Key), m)
-	if err != nil {
-		return errors.Join(err, recErr, fmt.Errorf("the backup stays at %s", backupDir(t.Key)))
-	}
-	r.printf("  %-12s restored %d paths and removed %d; the bundle matches the backup\n", "rollback", restored, removed)
-	return errors.Join(recErr, os.RemoveAll(backupDir(t.Key)))
+	return r.undo(
+		step{"record", func() (string, error) {
+			err := errors.Join(removeIfExists(t.recordPath()), removeIfExists(t.recordPath()+stagedSuffix))
+			return "no record left", err
+		}},
+		step{"restore", func() (string, error) {
+			if bk == nil {
+				// Nothing after the check changed the bundle.
+				left, err := removeStagedFiles(t)
+				return left + "nothing else to undo", err
+			}
+			restored, removed, err := restoreTree(r.ctx, t.App, bk)
+			if errors.Is(err, errVersionGone) {
+				return err.Error() + "; the backup is left for pruning", nil
+			}
+			if err != nil {
+				return "", fmt.Errorf("%w; the backup stays in %s", err, bk.dir)
+			}
+			return fmt.Sprintf("restored %d paths and removed %d; the bundle matches the backup", restored, removed),
+				dropBackup(bk.dir)
+		}},
+	)
 }
 
-// upgradeDesktop is steps 5 to 9, with the entitlements read back from claude.real.
-func upgradeDesktop(r *run, self, layout, originalSHA string) error {
+// upgradeDesktop is steps 5 to 9, with the entitlements read back from claude.real. old is
+// the record being replaced; adopting is true for an earlier tool's install.
+func upgradeDesktop(r *run, self string, old Record, adopting bool) error {
 	t := r.t
 	var ent string
 	swapped := false
 	defer func() { removeIfExists(ent) }()
+	backupPath := ""
+	if b, _ := findBackup(t, old); b != nil && !adopting {
+		backupPath = b.dir
+	}
 
 	err := r.seq(
 		step{"check", func() (string, error) {
@@ -126,7 +221,7 @@ func upgradeDesktop(r *run, self, layout, originalSHA string) error {
 				return "", err
 			}
 			left, err := removeStagedFiles(t)
-			if _, recorded, _ := t.installed(); !recorded {
+			if adopting {
 				return left + "claude.real is there without a record (an earlier tool); adopting it", err
 			}
 			return left + "claude.real is there; replacing only the shim", err
@@ -134,143 +229,189 @@ func upgradeDesktop(r *run, self, layout, originalSHA string) error {
 		step{"entitlements", func() (string, error) {
 			var n int
 			var err error
-			ent, n, err = extractEntitlements(t.realPath())
+			ent, n, err = extractEntitlements(r.ctx, t.realPath())
 			return fmt.Sprintf("%d entitlements from claude.real", n), err
 		}},
-		step{"stage-shim", func() (string, error) { return stageSignedShim(t, self, ent) }},
-		step{"preflight", func() (string, error) { return preflight(t.stagedPath()) }},
+		step{"stage-shim", func() (string, error) { return stageSignedShim(r.ctx, t, self, ent) }},
+		step{"preflight", func() (string, error) { return preflight(r.ctx, t.stagedPath()) }},
 		step{"swap", func() (string, error) {
 			d, err := swap(t)
 			swapped = err == nil
 			return d, err
 		}},
-		step{"seal", func() (string, error) { return seal(t, ent) }},
-		step{"record", func() (string, error) { return record(t, newRecord(layout, originalSHA)) }},
+		step{"seal", func() (string, error) { return seal(r.ctx, t, ent) }},
+		step{"record", func() (string, error) {
+			return record(t, newRecord(old.Layout, old.Original.SHA256, backupPath))
+		}},
 	)
 	if err == nil || failedAt(err) == "check" {
 		return err
 	}
 	if !swapped {
-		_, rbErr := removeStagedFiles(t)
-		if rbErr == nil {
-			r.printf("  %-12s removed the staged shim; the installed one stays\n", "rollback")
-		}
-		return r.rolledBack(err, rbErr)
+		return r.rolledBack(err, r.undo(step{"staged", func() (string, error) {
+			left, err := removeStagedFiles(t)
+			return left + "the installed shim stays", err
+		}}))
 	}
 	// The previous shim is gone once the new one is swapped in, so the known good state left
 	// is the original CLI; the next Desktop session installs again.
-	return r.rolledBack(err, r.rollbackToOriginal(layout))
+	bs := verifiedBackups(t, old)
+	steps, cleanup := r.originalSteps(old, bs)
+	defer cleanup()
+	steps = append(steps, step{"record", func() (string, error) {
+		return "the original CLI is back", removeIfExists(t.recordPath())
+	}})
+	if bs.ok != nil {
+		steps = append(steps, dropBackupStep(bs.ok.dir))
+	}
+	return r.rolledBack(err, r.undo(steps...))
 }
 
-func (r *run) rollbackToOriginal(layout string) error {
+// originalSteps are the steps that put Desktop's CLI back in place of the shim: restore
+// from a verified backup (byte for byte), else move claude.real back and seal the bundle.
+// A damaged backup falls back to the move-back when claude.real is there. When neither
+// can work the single step fails and names the way out. cleanup removes the temporary
+// entitlements file, whichever step the run stops at.
+func (r *run) originalSteps(rec Record, bs backups) (steps []step, cleanup func()) {
 	t := r.t
-	if layout == LayoutResign {
-		if m, err := loadManifest(t.Key); err == nil {
-			restored, removed, err := restoreTree(t.App, backupApp(t.Key), m)
+	var ent string
+	cleanup = func() { removeIfExists(ent) }
+	if b := bs.ok; b != nil {
+		return []step{{"restore", func() (string, error) {
+			restored, removed, err := restoreTree(r.ctx, t.App, b)
 			if err != nil {
-				return err
+				return "", err
 			}
-			r.printf("  %-12s restored %d paths from the backup and removed %d; the original CLI is back\n", "rollback", restored, removed)
-			return errors.Join(removeIfExists(t.recordPath()), os.RemoveAll(backupDir(t.Key)))
+			return fmt.Sprintf("restored %d paths from %s and removed %d; the bundle matches the manifest",
+				restored, b.dir, removed), nil
+		}}}, cleanup
+	}
+	if bs.damaged != nil {
+		if !isRegular(t.realPath()) && !looksOriginal(t.Exe) {
+			return []step{{"restore", func() (string, error) {
+				return "", fmt.Errorf("%w; claude.real is not there to move back either. Delete %s and reinstall "+
+					"this version from Desktop", bs.damage, bs.damaged.dir)
+			}}}, cleanup
 		}
+		r.printf("  warning: %v; moving claude.real back instead (delete %s to take a fresh backup next time)\n",
+			bs.damage, bs.damaged.dir)
+	} else if rec.Layout == LayoutResign {
+		_, err := findBackup(t, rec)
+		r.printf("  warning: no usable backup (%v); moving claude.real back instead\n", err)
 	}
-	if err := moveBack(t); err != nil {
-		return err
-	}
-	r.printf("  %-12s moved claude.real back to claude and re-sealed the bundle\n", "rollback")
-	return removeIfExists(t.recordPath())
+	return []step{
+		{"restore", func() (string, error) {
+			moved, err := moveRealBack(t)
+			if err != nil {
+				return "", err
+			}
+			if !moved {
+				return "claude.real was already moved back", nil
+			}
+			return "moved claude.real back to claude", nil
+		}},
+		{"entitlements", func() (string, error) {
+			var n int
+			var err error
+			ent, n, err = extractEntitlements(r.ctx, t.Exe)
+			return fmt.Sprintf("%d entitlements from claude", n), err
+		}},
+		{"seal", func() (string, error) { return seal(r.ctx, t, ent) }},
+	}, cleanup
 }
 
 func uninstallDesktop(r *run) (action, layout string, err error) {
 	t := r.t
-	rec, ok, adopted := t.installed()
-	if !ok && !adopted {
+	f := t.inspect()
+	if f.state == stateClean {
 		left, err := removeStagedFiles(t)
-		stale, sErr := dropStaleRecord(t)
-		r.printf("  %-12s %s%snothing installed\n", "check", left, stale)
-		return actionNone, "", errors.Join(err, sErr)
+		r.printf("  %-12s %snothing installed\n", "check", left)
+		return actionNone, "", errors.Join(err, removeIfExists(healPath(t.Key)))
 	}
-	layout = rec.Layout
-	if !ok {
+	layout = f.rec.Layout
+	if f.state != statePutBack && !f.recOK {
 		layout = LayoutResignAdopted
 	}
-	_, mErr := loadManifest(t.Key)
-	if mErr == nil && (layout == LayoutResign || !ok) {
-		err := r.seq(
-			step{"restore", func() (string, error) { return restoreDesktop(t) }},
-			step{"record", func() (string, error) { return unrecord(t) }},
-		)
-		if err == nil {
-			r.dropBackup()
-		}
+	bs := verifiedBackups(t, f.rec)
+	var steps []step
+	var cleanup func()
+	if f.state == statePutBack && bs.ok == nil {
+		steps, cleanup = r.putBackSteps()
+	} else {
+		steps, cleanup = r.originalSteps(f.rec, bs)
+	}
+	defer cleanup()
+	steps = append(steps, step{"record", func() (string, error) { return unrecord(t) }})
+	// The backup goes after the check that the bundle matches it, and after the record, so
+	// an interrupted uninstall can always start over from it.
+	if bs.ok != nil {
+		steps = append(steps, dropBackupStep(bs.ok.dir))
+	}
+	if err := r.seq(steps...); err != nil {
 		return actionUninstalled, layout, err
 	}
-	if layout == LayoutResign {
-		r.printf("  warning: no usable backup (%v); moving claude.real back instead\n", mErr)
-	}
-	var ent string
-	defer func() { removeIfExists(ent) }()
-	err = r.seq(
-		step{"entitlements", func() (string, error) {
-			src := t.realPath()
-			if !isRegular(src) {
-				src = t.Exe // an earlier uninstall already moved it back
-			}
-			var n int
-			var err error
-			ent, n, err = extractEntitlements(src)
-			return fmt.Sprintf("%d entitlements from %s", n, filepath.Base(src)), err
-		}},
-		step{"restore", func() (string, error) {
-			moved, err := moveRealBack(t)
-			if !moved {
-				return "claude.real was already moved back", err
-			}
-			return "moved claude.real back to claude", err
-		}},
-		step{"seal", func() (string, error) { return seal(t, ent) }},
-		step{"record", func() (string, error) { return unrecord(t) }},
-	)
-	if err == nil {
+	if bs.ok == nil && f.state != statePutBack {
 		r.printf("  note: the CLI is back, signed ad hoc with its original entitlements. It works the same\n" +
 			"        but is not byte-identical to Desktop's download: there was no backup to restore from.\n")
 	}
-	return actionUninstalled, layout, err
+	return actionUninstalled, layout, nil
 }
 
-func (r *run) dropBackup() {
-	if err := os.RemoveAll(backupDir(r.t.Key)); err != nil {
-		r.printf("  warning: could not remove the backup %s: %v\n", backupDir(r.t.Key), err)
-	}
+// putBackSteps uninstall a directory whose original-sized CLI is already back
+// (statePutBack) when there is no verified backup: claude.real goes, and the bundle is
+// sealed again only if it no longer verifies, so a bundle Desktop restored keeps its own
+// signature.
+func (r *run) putBackSteps() (steps []step, cleanup func()) {
+	t := r.t
+	var ent string
+	return []step{
+		{"restore", func() (string, error) {
+			left, err := removeStagedFiles(t)
+			if err != nil {
+				return "", err
+			}
+			if err := removeIfExists(t.realPath()); err != nil {
+				return "", err
+			}
+			return left + "claude is the original-sized CLI already; removed claude.real if it was there", nil
+		}},
+		{"seal", func() (string, error) {
+			if verifyBundle(r.ctx, t.App) == nil {
+				return "claude.app verifies as it is; its signature is left alone", nil
+			}
+			var err error
+			if ent, _, err = extractEntitlements(r.ctx, t.Exe); err != nil {
+				return "", err
+			}
+			return seal(r.ctx, t, ent)
+		}},
+	}, func() { removeIfExists(ent) }
 }
 
-func hasBackup(key string) bool {
-	_, err := loadManifest(key)
-	return err == nil
-}
+func dropBackup(dir string) error { return os.RemoveAll(dir) }
 
-func restoreDesktop(t Target) (string, error) {
-	m, err := loadManifest(t.Key)
-	if err != nil {
-		return "", err
-	}
-	restored, removed, err := restoreTree(t.App, backupApp(t.Key), m)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("restored %d paths from the backup and removed %d; the bundle matches the manifest", restored, removed), nil
+// dropBackupStep removes a backup once the bundle has been checked against it. Failing to
+// remove it does not fail the run: the CLI is already back, and prune or the next install
+// deals with the copy.
+func dropBackupStep(dir string) step {
+	return step{"backup", func() (string, error) {
+		if err := dropBackup(dir); err != nil {
+			return fmt.Sprintf("warning: could not remove %s: %v", dir, err), nil
+		}
+		return "removed " + dir, nil
+	}}
 }
 
 // stageReal is step 4: clone claude, sign the clone, rename it to claude.real.
-func stageReal(t Target, ent string) (string, error) {
+func stageReal(ctx context.Context, t Target, ent string) (string, error) {
 	staged := t.realStagedPath()
 	if err := removeIfExists(staged); err != nil {
 		return "", err
 	}
-	if err := cloneFile(t.Exe, staged); err != nil {
+	if err := cloneFile(ctx, t.Exe, staged); err != nil {
 		return "", err
 	}
-	if err := sign(staged, ent); err != nil {
+	if err := sign(ctx, staged, ent); err != nil {
 		return "", err
 	}
 	if err := os.Rename(staged, t.realPath()); err != nil {
@@ -280,11 +421,11 @@ func stageReal(t Target, ent string) (string, error) {
 }
 
 // stageSignedShim is step 5.
-func stageSignedShim(t Target, self, ent string) (string, error) {
-	if err := stageShim(self, t.stagedPath()); err != nil {
+func stageSignedShim(ctx context.Context, t Target, self, ent string) (string, error) {
+	if err := stageShim(ctx, self, t.stagedPath()); err != nil {
 		return "", err
 	}
-	if err := sign(t.stagedPath(), ent); err != nil {
+	if err := sign(ctx, t.stagedPath(), ent); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("build %s copied to %s and signed", build.Version, filepath.Base(t.stagedPath())), nil
@@ -299,11 +440,11 @@ func swap(t Target) (string, error) {
 }
 
 // seal is step 8.
-func seal(t Target, ent string) (string, error) {
-	if err := sign(t.App, ent); err != nil {
+func seal(ctx context.Context, t Target, ent string) (string, error) {
+	if err := sign(ctx, t.App, ent); err != nil {
 		return "", err
 	}
-	if err := verifyBundle(t.App); err != nil {
+	if err := verifyBundle(ctx, t.App); err != nil {
 		return "", err
 	}
 	return "claude.app signed; codesign -v --deep --strict passes", nil
@@ -316,34 +457,23 @@ func record(t Target, rec Record) (string, error) {
 	return fmt.Sprintf("%s: build %s, layout %s", t.recordPath(), rec.Build, rec.Layout), nil
 }
 
+// unrecord removes the record and the hook's back-off state for this version directory,
+// the last things an uninstall removes.
 func unrecord(t Target) (string, error) {
-	if err := removeIfExists(t.recordPath()); err != nil {
+	if err := errors.Join(removeIfExists(t.recordPath()), removeIfExists(healPath(t.Key))); err != nil {
 		return "", err
 	}
 	return "removed " + t.recordPath(), nil
 }
 
-// moveBack is the uninstall of an install without a backup: claude.real goes back to
-// claude and the bundle is sealed again.
-func moveBack(t Target) error {
-	src := t.realPath()
-	if !isRegular(src) {
-		src = t.Exe
-	}
-	ent, _, err := extractEntitlements(src)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(ent)
-	if _, err := moveRealBack(t); err != nil {
-		return err
-	}
-	_, err = seal(t, ent)
-	return err
-}
-
+// moveRealBack renames claude.real over claude. With no claude.real it accepts "already
+// moved back" only when claude is original-sized: a shim there would mean the CLI is gone.
 func moveRealBack(t Target) (moved bool, err error) {
 	if !isRegular(t.realPath()) {
+		if !looksOriginal(t.Exe) {
+			return false, fmt.Errorf("%s is missing and %s is not the CLI: the CLI file is gone. "+
+				"Reinstall this version from Desktop", t.realPath(), t.Exe)
+		}
 		_, err := removeStagedFiles(t)
 		return false, err
 	}

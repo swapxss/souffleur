@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,7 +17,7 @@ import (
 )
 
 // staleLockAge is how long a held lock may last before doctor calls it stuck. An install
-// takes about a second; the hook that runs it is killed after ten.
+// takes a few seconds; the hook that runs it is killed after thirty.
 var staleLockAge = time.Minute
 
 func status(w Writer) int {
@@ -32,8 +33,9 @@ func status(w Writer) int {
 	for _, t := range targets {
 		fmt.Fprintf(w, "  %s %s\n", t.Kind, t.Key)
 		fmt.Fprintf(w, "    cli    %s\n", t.Exe)
-		fmt.Fprintf(w, "    state  %s\n", describeInstall(t))
-		if _, ok, _ := t.installed(); ok {
+		f := t.inspect()
+		fmt.Fprintf(w, "    state  %s\n", describeInstall(t, f))
+		if f.hasRec {
 			fmt.Fprintf(w, "    record %s\n", t.recordPath())
 		}
 	}
@@ -43,17 +45,28 @@ func status(w Writer) int {
 	return 0
 }
 
-func describeInstall(t Target) string {
-	rec, ok, adopted := t.installed()
-	switch {
-	case ok:
+func describeInstall(t Target, f found) string {
+	switch f.state {
+	case stateInstalled:
 		return fmt.Sprintf("installed, layout %s, build %s (%s), since %s",
-			rec.Layout, rec.Build, compareBuild(rec.Build), rec.InstalledAt)
-	case adopted:
+			f.rec.Layout, f.rec.Build, compareBuild(f.rec.Build), f.rec.InstalledAt)
+	case stateAdopted:
 		return fmt.Sprintf("installed by an earlier tool (%s without a record); souffleur install adopts it",
 			filepath.Base(t.realPath()))
+	case statePutBack:
+		return "not in effect: " + putBackWhat(t, f) + "; souffleur install recovers it"
+	case stateBroken:
+		return "broken: " + brokenError(t, f).Error()
 	}
 	return "not installed"
+}
+
+// putBackWhat describes a statePutBack target.
+func putBackWhat(t Target, f found) string {
+	if f.hasRec {
+		return fmt.Sprintf("the original CLI is back at %s under %s", filepath.Base(t.Exe), filepath.Base(t.recordPath()))
+	}
+	return fmt.Sprintf("%s is a leftover beside the original CLI", filepath.Base(t.realPath()))
 }
 
 func compareBuild(b string) string {
@@ -117,7 +130,7 @@ func printSessions(w io.Writer, n int) {
 	for _, f := range files[:min(n, len(files))] {
 		id := strings.TrimSuffix(f.name, ".json")
 		var rep sessionReport
-		b, err := os.ReadFile(filepath.Join(dir, f.name))
+		b, err := readSmall(filepath.Join(dir, f.name))
 		if err == nil {
 			err = json.Unmarshal(b, &rep)
 		}
@@ -175,13 +188,21 @@ func doctor(w Writer) int {
 	d := &doctorRun{w: w}
 	fmt.Fprintf(w, "souffleur %s, config %s\n", build.Version, config.Dir())
 
-	fmt.Fprintln(w, "\nlocks")
-	busy := d.checkLocks()
-
 	targets := discover()
-	known := map[string]bool{}
+	fmt.Fprintln(w, "\nlocks")
+	busy := d.checkLocks(targets)
+
+	present := map[string]bool{}
 	for _, t := range targets {
-		known[t.Key] = true
+		present[t.Key] = true
+	}
+	if scanDesktop {
+		_, keys, _ := scanDesktopRoot(desktopRoot())
+		for k := range keys {
+			present[k] = true
+		}
+	}
+	for _, t := range targets {
 		fmt.Fprintf(w, "\n%s %s\n", t.Kind, t.Key)
 		if busy[t.Key] {
 			d.note("an install is running on it now; skipped")
@@ -194,7 +215,7 @@ func doctor(w Writer) int {
 	}
 
 	fmt.Fprintln(w, "\nbackups")
-	d.checkBackups(known, busy)
+	d.checkBackups(present, busy)
 
 	if d.problems == 0 {
 		fmt.Fprintln(w, "\nno problems found")
@@ -206,24 +227,22 @@ func doctor(w Writer) int {
 
 // checkLocks reports locks held for longer than an install takes, and returns the keys
 // whose lock is held right now so the other checks leave them alone.
-func (d *doctorRun) checkLocks() map[string]bool {
+func (d *doctorRun) checkLocks(targets []Target) map[string]bool {
 	busy := map[string]bool{}
-	dir := config.Path("state", "locks")
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".lock") {
-			continue
-		}
-		key := strings.TrimSuffix(e.Name(), ".lock")
-		held, pid, since := lockHolder(filepath.Join(dir, e.Name()))
-		if !held {
-			continue
-		}
-		busy[key] = true
-		if !since.IsZero() && time.Since(since) > staleLockAge {
-			d.problem("lock %s held by pid %d since %s; that process looks stuck", key, pid, since.Format(time.RFC3339))
-		} else {
-			d.note("lock %s held by pid %d: an install is running", key, pid)
+	for _, t := range targets {
+		p := lockPath(t)
+		held, exists, pid, since := lockHolder(p)
+		switch {
+		case held && !since.IsZero() && time.Since(since) > staleLockAge:
+			busy[t.Key] = true
+			d.problem("lock %s held by pid %d since %s; that process looks stuck", p, pid, since.Format(time.RFC3339))
+		case held:
+			busy[t.Key] = true
+			d.note("lock %s held by pid %d: an install is running", p, pid)
+		case exists:
+			// A holder removes the file as it unlocks; one left behind was killed, and the next
+			// run on this target takes it over and removes it.
+			d.note("lock %s was left by a run that was stopped; the next install or uninstall removes it", p)
 		}
 	}
 	if len(busy) == 0 {
@@ -233,33 +252,39 @@ func (d *doctorRun) checkLocks() map[string]bool {
 }
 
 func (d *doctorRun) checkTarget(t Target) {
-	rec, ok, adopted := t.installed()
-	switch {
-	case ok:
-		d.ok("installed: layout %s, build %s", rec.Layout, rec.Build)
-		if rec.Build != build.Version {
-			d.problem("installed build %s differs from this binary's %s; run souffleur install to upgrade", rec.Build, build.Version)
+	f := t.inspect()
+	switch f.state {
+	case stateInstalled:
+		d.ok("installed: layout %s, build %s", f.rec.Layout, f.rec.Build)
+		if f.rec.Build != build.Version {
+			d.problem("installed build %s differs from this binary's %s; run souffleur install to upgrade", f.rec.Build, build.Version)
 		}
-		if !isRegular(t.realPath()) {
-			d.problem("%s is missing although %s says installed; run souffleur uninstall", t.realPath(), t.recordPath())
-		}
-	case adopted:
+	case stateAdopted:
 		d.problem("installed by an earlier tool (no %s); run souffleur install to adopt it", filepath.Base(t.recordPath()))
+	case statePutBack:
+		d.problem("the shim is not in effect: %s; souffleur install recovers it, souffleur uninstall cleans up", putBackWhat(t, f))
+	case stateBroken:
+		d.problem("%v", brokenError(t, f))
 	default:
 		d.ok("not installed")
 	}
 	d.checkLeftovers(t)
 	if t.Kind == KindDesktop {
 		d.checkSignatures(t)
-		if ok && rec.Layout == LayoutResign && !hasBackup(t.Key) {
-			d.problem("no backup in %s: uninstall can only move claude.real back, not restore byte for byte", backupDir(t.Key))
+		if f.state == stateInstalled && f.rec.Layout == LayoutResign {
+			if b, err := findBackup(t, f.rec); b == nil {
+				d.problem("no backup in %s (%v): uninstall can only move claude.real back, not restore byte for byte",
+					backupDir(t.Key), err)
+			} else if f.rec.Backup != "" && filepath.Clean(f.rec.Backup) != b.dir {
+				d.note("the record names the backup %s, which is gone; using %s", f.rec.Backup, b.dir)
+			}
 		}
 	}
-	if t.Kind == KindSSH && ok && rec.Original.SHA256 != "" && isRegular(t.realPath()) {
+	if t.Kind == KindSSH && f.state == stateInstalled && f.rec.Original.SHA256 != "" {
 		if sum, _, err := hashFile(t.realPath()); err != nil {
 			d.problem("%v", err)
-		} else if sum != rec.Original.SHA256 {
-			d.problem("%s has sha256 %s, the record says the original had %s", t.realPath(), sum, rec.Original.SHA256)
+		} else if sum != f.rec.Original.SHA256 {
+			d.problem("%s has sha256 %s, the record says the original had %s", t.realPath(), sum, f.rec.Original.SHA256)
 		} else {
 			d.ok("%s matches the original's sha256", filepath.Base(t.realPath()))
 		}
@@ -267,13 +292,14 @@ func (d *doctorRun) checkTarget(t Target) {
 }
 
 func (d *doctorRun) checkSignatures(t Target) {
-	if err := verifyBundle(t.App); err != nil {
+	ctx := context.Background()
+	if err := verifyBundle(ctx, t.App); err != nil {
 		d.problem("signature: %v", err)
 	} else {
 		d.ok("codesign -v --deep --strict claude.app passes")
 	}
 	if isRegular(t.realPath()) {
-		if _, err := tool(codesignTool, "-v", t.realPath()); err != nil {
+		if _, err := tool(ctx, codesignTool, "-v", t.realPath()); err != nil {
 			d.problem("signature: %v", err)
 		} else {
 			d.ok("codesign -v claude.real passes")
@@ -306,9 +332,10 @@ func (d *doctorRun) checkLeftovers(t Target) {
 	}
 }
 
-// checkBackups verifies every backup against its manifest: a damaged backup would make
-// uninstall refuse to restore.
-func (d *doctorRun) checkBackups(known, busy map[string]bool) {
+// checkBackups verifies every backup in this config directory against its manifest. A
+// damaged one is not used: uninstall moves claude.real back instead, and the next install
+// replaces it.
+func (d *doctorRun) checkBackups(present, busy map[string]bool) {
 	dir := config.Path("state", "originals")
 	entries, _ := os.ReadDir(dir)
 	if len(entries) == 0 {
@@ -316,31 +343,36 @@ func (d *doctorRun) checkBackups(known, busy map[string]bool) {
 	}
 	for _, e := range entries {
 		name := e.Name()
+		path := filepath.Join(dir, name)
 		if key, partial := strings.CutSuffix(name, ".partial"); partial {
-			if !busy[key] {
-				d.problem("unfinished backup %s; the next install of %s replaces it", filepath.Join(dir, name), key)
+			switch {
+			case busy[key]:
+			case present[key]:
+				d.problem("unfinished backup %s; the next install of %s replaces it", path, key)
+			default:
+				d.problem("unfinished backup %s of a version directory that is gone; the next Desktop session's "+
+					"housekeeping deletes it, or delete it yourself", path)
 			}
 			continue
 		}
 		if busy[name] {
 			continue
 		}
-		m, err := loadManifest(name)
+		m, err := loadManifestAt(path, name)
 		if err != nil {
-			d.problem("backup %s: %v", name, err)
+			d.problem("backup %s: %v; delete %s if nothing needs it", name, err, path)
 			continue
 		}
-		diffs, err := diffTree(backupApp(name), m.Entries)
-		switch {
-		case err != nil:
-			d.problem("backup %s: %v", name, err)
-		case len(diffs) > 0:
-			d.problem("%v", diffError("backup "+name+" does not match its manifest", diffs))
-		default:
+		b := &backup{dir: path, m: m}
+		if err := b.verify(); err != nil {
+			d.problem("%v; uninstall moves claude.real back instead of using it. Delete %s to let the next "+
+				"install take a fresh backup", err, path)
+		} else {
 			d.ok("backup %s matches its manifest (%d paths)", name, len(m.Entries))
 		}
-		if !known[name] {
-			d.note("backup %s belongs to a version directory that is gone; %s can be deleted", name, filepath.Join(dir, name))
+		if !present[name] {
+			d.note("backup %s belongs to a version directory that is gone; the next Desktop session's housekeeping "+
+				"deletes it, or delete %s yourself", name, path)
 		}
 	}
 }

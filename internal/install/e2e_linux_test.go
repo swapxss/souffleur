@@ -31,7 +31,9 @@ func TestEndToEndOnALinuxHost(t *testing.T) {
 	}
 	home, _ := sandbox(t)
 	runTool = execTool
-	minOriginalSize = 1
+	// The stand-in CLI is this test binary, megabytes; the shim is a short script. The limit
+	// sits between them, as 50 MB sits between the shim and Desktop's CLI.
+	minOriginalSize = 1024
 	t.Setenv(fakeCLIEnv, "1") // inherited by the preflight and by the shim's exec
 
 	self, err := os.Executable()

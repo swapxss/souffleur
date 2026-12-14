@@ -439,19 +439,26 @@ func TestDesktopUninstallWithoutBackupMovesBack(t *testing.T) {
 	}
 }
 
-func TestDesktopUninstallRefusesDamagedBackup(t *testing.T) {
+// A backup that no longer matches its manifest cannot give Desktop's bytes back, but it
+// must not block uninstall either: claude.real is there, so the CLI is moved back.
+func TestDesktopUninstallWithDamagedBackupMovesBack(t *testing.T) {
 	home, _ := sandbox(t)
 	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
 	if _, err := Install(tg, fakeSelf(t, home), nil); err != nil {
 		t.Fatal(err)
 	}
-	installed := snapshot(t, tg.Root)
+	realBefore := readFile(t, tg.realPath())
 	write(t, filepath.Join(backupApp(tg.Key), "Contents", "Info.plist"), "tampered", 0o644)
-	err := Uninstall(tg, nil)
-	if err == nil || stepOf(t, err) != "restore" || !strings.Contains(err.Error(), "does not match its manifest") {
-		t.Fatalf("Uninstall = %v, want a refusal at restore", err)
+	var out bytes.Buffer
+	if err := Uninstall(tg, &out); err != nil {
+		t.Fatalf("Uninstall = %v\n%s", err, out.String())
 	}
-	sameTree(t, "after refusal", installed, snapshot(t, tg.Root))
+	if !strings.Contains(out.String(), "does not match its manifest") || !strings.Contains(out.String(), backupDir(tg.Key)) {
+		t.Errorf("the fallback did not name the damaged backup:\n%s", out.String())
+	}
+	if readFile(t, tg.Exe) != realBefore || exists(tg.realPath()) || exists(tg.recordPath()) {
+		t.Errorf("claude.real was not moved back:\n%s", out.String())
+	}
 }
 
 func TestUninstallNothingInstalled(t *testing.T) {
@@ -511,8 +518,10 @@ func TestDesktopAdoptFailingAfterSwapMovesBack(t *testing.T) {
 	if readFile(t, tg.Exe) != realBefore || exists(tg.realPath()) || exists(tg.recordPath()) {
 		t.Errorf("not moved back to the original:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "moved claude.real back to claude and re-sealed") {
-		t.Errorf("rollback not reported:\n%s", out.String())
+	for _, want := range []string{"rollback     moved claude.real back to claude", "rollback     claude.app signed", "rollback     the original CLI is back"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("rollback did not report %q:\n%s", want, out.String())
+		}
 	}
 
 	// Before the swap the earlier shim stays as it was.
@@ -556,9 +565,7 @@ func TestDesktopRestoredBundleUnderStaleRecordReinstalls(t *testing.T) {
 	if _, err := Install(tg, self, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restoreDesktop(tg); err != nil { // what a bundle restore leaves: original files, record still there
-		t.Fatal(err)
-	}
+	putBackOriginal(t, tg) // what a bundle restore leaves: original files, record still there
 	if !exists(tg.recordPath()) {
 		t.Fatal("the test needs the record to survive the restore")
 	}
@@ -583,9 +590,7 @@ func TestDesktopUninstallDropsStaleRecord(t *testing.T) {
 	if _, err := Install(tg, fakeSelf(t, home), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restoreDesktop(tg); err != nil {
-		t.Fatal(err)
-	}
+	putBackOriginal(t, tg)
 	if err := Uninstall(tg, nil); err != nil {
 		t.Fatal(err)
 	}

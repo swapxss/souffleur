@@ -250,7 +250,7 @@ func TestDoctor(t *testing.T) {
 			return func() { os.Rename(backupDir(tg.Key)+".away", backupDir(tg.Key)) }
 		}},
 		{"stale lock", "looks stuck", func() func() {
-			unlock, err := lockTarget("some-key")
+			unlock, err := lockTarget(ssh)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -271,7 +271,7 @@ func TestDoctor(t *testing.T) {
 	}
 
 	// A lock held right now is an install in progress: noted, and the target is left alone.
-	unlock, err := lockTarget(tg.Key)
+	unlock, err := lockTarget(tg)
 	if err != nil {
 		t.Fatal(err)
 	}

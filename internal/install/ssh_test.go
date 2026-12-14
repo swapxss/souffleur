@@ -161,8 +161,8 @@ func TestSSHUninstallRefusesWhenOriginalIsGone(t *testing.T) {
 	}
 	os.Remove(tg.realPath())
 	err := Uninstall(tg, nil)
-	if err == nil || stepOf(t, err) != "verify" {
-		t.Fatalf("Uninstall = %v, want a verify failure", err)
+	if err == nil || stepOf(t, err) != "restore" || !strings.Contains(err.Error(), "the CLI file is gone") {
+		t.Fatalf("Uninstall = %v, want a restore failure saying the CLI is gone", err)
 	}
 	if !exists(tg.recordPath()) {
 		t.Error("the record went although the original was not restored")

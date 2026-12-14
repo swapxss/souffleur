@@ -8,7 +8,12 @@ package install
 import (
 	"errors"
 	"fmt"
+	"time"
 )
+
+// Deadline, when set, cuts every lock wait and external tool to the time left before it.
+// The hook sets it so an install rolls back before Claude Code's hook timeout kills it.
+var Deadline time.Time
 
 // Op selects what Main does.
 type Op int
@@ -49,6 +54,7 @@ type Record struct {
 	Original    struct {
 		SHA256 string `json:"sha256"`
 	} `json:"original"`
+	Backup string `json:"backup,omitempty"` // absolute path of state/originals/<key>, whatever config dir wrote it
 }
 
 // StepError says where an install, upgrade or uninstall stopped.
@@ -71,8 +77,11 @@ func TargetForCLI(exe string) (t Target, ok bool) { return targetForCLI(exe) }
 // files in $HOME/.claude/remote/ccd-cli on Linux.
 func Discover() []Target { return discover() }
 
-// Installed reports what is installed in t: the record when .souffleur.json exists;
-// adopted is true when the shim layout is there without a record (an earlier tool).
+// Installed reports what is installed in t. ok means installed as docs/design.md defines
+// it: .souffleur.json, claude.real (F.real), and a claude (F) that is not original-sized;
+// rec is then the record. adopted is true when claude.real and a shim-sized claude are
+// there without a record (an earlier tool). A record or claude.real beside an
+// original-sized claude is neither: the original was put back, and Install recovers it.
 func (t Target) Installed() (rec Record, ok bool, adopted bool) { return t.installed() }
 
 // Install installs into t, or upgrades the shim when another build is installed.

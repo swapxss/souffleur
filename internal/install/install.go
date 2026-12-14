@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,12 +48,16 @@ func uninstall(t Target, out Writer) error {
 	return err
 }
 
-// run carries one install, upgrade or uninstall: where it prints and what it logs.
+// run carries one install, upgrade or uninstall: where it prints, what it logs, and the
+// context its tools run under.
 type run struct {
 	t     Target
 	out   io.Writer
 	op    string // "install", "upgrade" or "uninstall"; an install can turn into an upgrade
 	start time.Time
+	// ctx ends at Deadline; a rollback switches it to one that ends rollbackGrace later.
+	ctx   context.Context
+	grace context.Context
 }
 
 // withLock takes the target's lock, runs f and appends the outcome to state/installs.jsonl.
@@ -61,11 +66,16 @@ func withLock(t Target, op string, out Writer, f func(*run) (string, string, err
 	if out == nil {
 		out = io.Discard
 	}
-	r := &run{t: t, out: out, op: op, start: time.Now()}
+	ctx, cancel := runContext(0)
+	defer cancel()
+	grace, cancelGrace := runContext(rollbackGrace)
+	defer cancelGrace()
+	r := &run{t: t, out: out, op: op, start: time.Now(), ctx: ctx, grace: grace}
 	r.printf("%s %s %s (%s)\n", op, t.Kind, t.Key, t.Exe)
-	unlock, err := lockTarget(t.Key)
+	wait := timeLeft(lockWait)
+	unlock, err := lockTarget(t)
 	if errors.Is(err, ErrBusy) {
-		r.printf("  %-12s another install holds %s; gave up after %s\n", "lock", lockPath(t.Key), lockWait)
+		r.printf("  %-12s another install holds %s; gave up after %s\n", "lock", lockPath(t), wait.Round(time.Millisecond))
 		return "", ErrBusy
 	}
 	if err != nil {
@@ -112,6 +122,21 @@ func (r *run) seq(steps ...step) error {
 			return &StepError{Step: s.name, Err: err}
 		}
 		r.printf("  %-12s %s\n", s.name, detail)
+	}
+	return nil
+}
+
+// undo runs rollback steps. They print under "rollback", stepHook never fails them, and
+// their tools may run rollbackGrace past Deadline: the forward steps stopped at Deadline so
+// that this has time to finish.
+func (r *run) undo(steps ...step) error {
+	r.ctx = r.grace
+	for _, s := range steps {
+		detail, err := s.do()
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.name, err)
+		}
+		r.printf("  %-12s %s\n", "rollback", detail)
 	}
 	return nil
 }
@@ -183,9 +208,10 @@ func appendLine(path string, v any) error {
 	return errors.Join(werr, f.Close())
 }
 
-// newRecord is the record for an install of this build.
-func newRecord(layout, originalSHA string) Record {
-	rec := Record{V: 1, Build: build.Version, Layout: layout, InstalledAt: now()}
+// newRecord is the record for an install of this build. backup is the absolute path of
+// the backup directory, "" when there is none.
+func newRecord(layout, originalSHA, backup string) Record {
+	rec := Record{V: 1, Build: build.Version, Layout: layout, InstalledAt: now(), Backup: backup}
 	rec.Original.SHA256 = originalSHA
 	return rec
 }
@@ -272,11 +298,11 @@ func checkSelf(self string) error {
 
 // stageShim copies self to dst with mode 755. Signing, where the layout needs it, is the
 // caller's.
-func stageShim(self, dst string) error {
+func stageShim(ctx context.Context, self, dst string) error {
 	if err := removeIfExists(dst); err != nil {
 		return err
 	}
-	if err := cloneFile(self, dst); err != nil {
+	if err := cloneFile(ctx, self, dst); err != nil {
 		return err
 	}
 	return os.Chmod(dst, 0o755)

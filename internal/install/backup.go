@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,9 +47,86 @@ func (m manifest) sha256Of(path string) string {
 	return ""
 }
 
-func backupDir(key string) string    { return config.Path("state", "originals", key) }
-func backupApp(key string) string    { return filepath.Join(backupDir(key), "claude.app") }
-func manifestPath(key string) string { return filepath.Join(backupDir(key), "manifest.json") }
+// backupDir is where this config directory keeps the backup of key.
+func backupDir(key string) string { return config.Path("state", "originals", key) }
+
+// backup is one backup directory and its manifest.
+type backup struct {
+	dir string
+	m   manifest
+}
+
+func (b *backup) app() string { return filepath.Join(b.dir, "claude.app") }
+
+// verify checks the copy in b against its manifest, file by file.
+func (b *backup) verify() error {
+	diffs, err := diffTree(b.app(), b.m.Entries)
+	if err != nil {
+		return fmt.Errorf("read backup %s: %w", b.dir, err)
+	}
+	if len(diffs) > 0 {
+		return diffError("backup "+b.dir+" does not match its manifest", diffs)
+	}
+	return nil
+}
+
+// backupCandidates lists where a backup of t can be: the directory the record names, then
+// this config directory's. The record's path counts only when it is absolute and ends in
+// the key, so a record cannot point restore or removal at an unrelated directory.
+func backupCandidates(t Target, rec Record) []string {
+	var dirs []string
+	if b := filepath.Clean(rec.Backup); rec.Backup != "" && filepath.IsAbs(b) && filepath.Base(b) == t.Key {
+		dirs = append(dirs, b)
+	}
+	if d, err := filepath.Abs(backupDir(t.Key)); err == nil && (len(dirs) == 0 || dirs[0] != d) {
+		dirs = append(dirs, d)
+	}
+	return dirs
+}
+
+// findBackup returns the first candidate whose manifest loads, without checking the copy.
+func findBackup(t Target, rec Record) (*backup, error) {
+	var first error
+	for _, dir := range backupCandidates(t, rec) {
+		m, err := loadManifestAt(dir, t.Key)
+		if err == nil {
+			return &backup{dir: dir, m: m}, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return nil, first
+}
+
+// backups is what verifiedBackups found for a target.
+type backups struct {
+	ok      *backup // the first candidate that matches its manifest
+	damaged *backup // the first candidate whose manifest loads but whose copy does not match
+	damage  error   // what is wrong with damaged
+}
+
+// verifiedBackups checks every candidate in order, stopping at the first that matches its
+// manifest. It reads every byte of the backups it checks, so a run calls it once.
+func verifiedBackups(t Target, rec Record) backups {
+	var bs backups
+	for _, dir := range backupCandidates(t, rec) {
+		m, err := loadManifestAt(dir, t.Key)
+		if err != nil {
+			continue
+		}
+		b := &backup{dir: dir, m: m}
+		if err := b.verify(); err != nil {
+			if bs.damaged == nil {
+				bs.damaged, bs.damage = b, err
+			}
+			continue
+		}
+		bs.ok = b
+		break
+	}
+	return bs
+}
 
 func hashFile(path string) (sum string, size int64, err error) {
 	f, err := os.Open(path)
@@ -156,35 +234,39 @@ func diffError(what string, diffs []string) error {
 
 // createBackup clones app into state/originals/<key>/ and writes its manifest. It builds
 // the copy under a temporary name and renames it at the end, so an interrupted run never
-// leaves something that looks like a finished backup.
-func createBackup(key, app string) (manifest, error) {
-	dir := backupDir(key)
+// leaves something that looks like a finished backup. The caller has established that no
+// verified backup is there: one that does not match its manifest is replaced.
+func createBackup(ctx context.Context, key, app string) (*backup, error) {
+	dir, err := filepath.Abs(backupDir(key))
+	if err != nil {
+		return nil, err
+	}
 	partial := dir + ".partial"
 	if err := errors.Join(os.RemoveAll(partial), os.RemoveAll(dir)); err != nil {
-		return manifest{}, fmt.Errorf("clear old backup: %w", err)
+		return nil, fmt.Errorf("clear old backup: %w", err)
 	}
 	if err := os.MkdirAll(partial, 0o755); err != nil {
-		return manifest{}, err
+		return nil, err
 	}
-	m, err := fillBackup(key, app, partial)
+	m, err := fillBackup(ctx, key, app, partial)
 	if err == nil {
 		err = os.Rename(partial, dir)
 	}
 	if err != nil {
 		os.RemoveAll(partial)
-		return manifest{}, err
+		return nil, err
 	}
-	return m, nil
+	return &backup{dir: dir, m: m}, nil
 }
 
-func fillBackup(key, app, partial string) (manifest, error) {
+func fillBackup(ctx context.Context, key, app, partial string) (manifest, error) {
 	entries, err := scanTree(app)
 	if err != nil {
 		return manifest{}, fmt.Errorf("read %s: %w", app, err)
 	}
 	m := manifest{V: 1, Key: key, App: app, TakenAt: now(), Entries: entries}
 	copyApp := filepath.Join(partial, "claude.app")
-	if err := cloneTree(app, copyApp); err != nil {
+	if err := cloneTree(ctx, app, copyApp); err != nil {
 		return manifest{}, err
 	}
 	diffs, err := diffTree(copyApp, entries)
@@ -204,35 +286,41 @@ func fillBackup(key, app, partial string) (manifest, error) {
 	return m, nil
 }
 
-func loadManifest(key string) (manifest, error) {
+func loadManifestAt(dir, key string) (manifest, error) {
 	var m manifest
-	b, err := os.ReadFile(manifestPath(key))
+	path := filepath.Join(dir, "manifest.json")
+	b, err := readSmall(path)
 	if err != nil {
 		return m, err
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
-		return m, fmt.Errorf("read %s: %w", manifestPath(key), err)
+		return m, fmt.Errorf("read %s: %w", path, err)
 	}
 	if m.Key != key || len(m.Entries) == 0 {
-		return m, fmt.Errorf("read %s: not a manifest for %s", manifestPath(key), key)
+		return m, fmt.Errorf("read %s: not a manifest for %s", path, key)
 	}
 	return m, nil
 }
 
-// restoreTree makes live byte-identical to the backup described by m: files that differ
-// are cloned back under a temporary name and renamed into place, paths the manifest does
-// not list are removed, and the result is checked against the manifest. It changes
-// nothing until it has checked the backup itself.
-func restoreTree(live, backup string, m manifest) (restored, removed int, err error) {
-	diffs, err := diffTree(backup, m.Entries)
-	if err != nil {
-		return 0, 0, fmt.Errorf("read backup %s: %w", backup, err)
+// errVersionGone means the version directory a restore was to write into no longer exists.
+var errVersionGone = errors.New("the version directory is gone (Desktop removed this version); nothing to restore")
+
+// restoreTree makes live byte-identical to the backup b, which the caller has verified:
+// files that differ are cloned back under a temporary name and renamed into place, paths
+// the manifest does not list are removed, and the result is checked against the manifest.
+// It never recreates the version directory around live: Desktop may delete an old version
+// at any moment, and a restore that brought it back would leave an untracked copy of a
+// whole CLI. So it checks that directory first and makes missing directories with Mkdir,
+// which fails rather than create a vanished parent.
+func restoreTree(ctx context.Context, live string, b *backup) (restored, removed int, err error) {
+	if _, err := os.Stat(filepath.Dir(live)); errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, fmt.Errorf("%s: %w", filepath.Dir(live), errVersionGone)
 	}
-	if len(diffs) > 0 {
-		return 0, 0, diffError("backup "+backup+" does not match its manifest", diffs)
+	if err := os.Mkdir(live, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return 0, 0, err
 	}
-	for _, e := range m.Entries {
-		changed, err := restoreEntry(live, backup, e)
+	for _, e := range b.m.Entries {
+		changed, err := restoreEntry(ctx, live, b.app(), e)
 		if err != nil {
 			return restored, removed, err
 		}
@@ -240,10 +328,10 @@ func restoreTree(live, backup string, m manifest) (restored, removed int, err er
 			restored++
 		}
 	}
-	if removed, err = removeExtras(live, m.Entries); err != nil {
+	if removed, err = removeExtras(live, b.m.Entries); err != nil {
 		return restored, removed, err
 	}
-	diffs, err = diffTree(live, m.Entries)
+	diffs, err := diffTree(live, b.m.Entries)
 	if err != nil {
 		return restored, removed, err
 	}
@@ -253,7 +341,7 @@ func restoreTree(live, backup string, m manifest) (restored, removed int, err er
 	return restored, removed, nil
 }
 
-func restoreEntry(live, backup string, e entry) (changed bool, err error) {
+func restoreEntry(ctx context.Context, live, backup string, e entry) (changed bool, err error) {
 	dst := filepath.Join(live, filepath.FromSlash(e.Path))
 	src := filepath.Join(backup, filepath.FromSlash(e.Path))
 	var perm os.FileMode
@@ -282,7 +370,7 @@ func restoreEntry(live, backup string, e entry) (changed bool, err error) {
 	}
 	switch e.Type {
 	case "dir":
-		if err := os.MkdirAll(dst, perm); err != nil {
+		if err := os.Mkdir(dst, perm); err != nil {
 			return false, err
 		}
 		return true, os.Chmod(dst, perm)
@@ -296,7 +384,7 @@ func restoreEntry(live, backup string, e entry) (changed bool, err error) {
 	default:
 		tmp := dst + ".restore" + stagedSuffix
 		removeIfExists(tmp)
-		if err := cloneFile(src, tmp); err != nil {
+		if err := cloneFile(ctx, src, tmp); err != nil {
 			return false, err
 		}
 		if err := os.Chmod(tmp, perm); err != nil {
@@ -349,29 +437,43 @@ func removeExtras(live string, want []entry) (int, error) {
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
+// pruneBackups deletes state/originals/<key>/ and <key>.partial/ when key names no
+// version directory under Desktop's claude-code directory. It decides by key, never by
+// the path a manifest recorded, so a moved home directory does not make a live version look
+// gone. Any doubt keeps the backup: Desktop's directory missing or unreadable, or a backup
+// that a target's record names.
 func pruneBackups() []string {
-	dir := config.Path("state", "originals")
+	if !scanDesktop {
+		return nil
+	}
+	ts, present, ok := scanDesktopRoot(desktopRoot())
+	if !ok {
+		return nil
+	}
+	named := map[string]bool{}
+	for _, t := range ts {
+		if rec, err := readRecord(t.recordPath()); err == nil && rec.Backup != "" {
+			named[filepath.Clean(rec.Backup)] = true
+		}
+	}
+	dir, err := filepath.Abs(config.Path("state", "originals"))
+	if err != nil {
+		return nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	var removed []string
 	for _, e := range entries {
-		key := e.Name()
-		if !e.IsDir() || strings.HasSuffix(key, ".partial") {
+		name := e.Name()
+		key := strings.TrimSuffix(name, ".partial")
+		p := filepath.Join(dir, name)
+		if !e.IsDir() || !keyPart.MatchString(key) || present[key] || named[p] {
 			continue
 		}
-		m, err := loadManifest(key)
-		if err != nil || m.App == "" {
-			continue // unreadable or not a bundle backup: doctor reports it, nothing is guessed here
-		}
-		// Only a version directory that is positively gone counts; any other error (a
-		// permission problem, a volume not mounted) leaves the backup alone.
-		if _, err := os.Stat(filepath.Dir(m.App)); !errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if os.RemoveAll(filepath.Join(dir, key)) == nil {
-			removed = append(removed, key)
+		if os.RemoveAll(p) == nil {
+			removed = append(removed, name)
 		}
 	}
 	return removed

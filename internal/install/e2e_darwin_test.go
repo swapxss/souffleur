@@ -4,6 +4,7 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 	"github.com/swapxss/souffleur--claude-code-prompt/internal/build"
 )
 
-// A stand-in for Desktop's CLI: answers --version like the real one.
+// A stand-in for Desktop's CLI: answers --version like the real one. The padding makes it
+// several times the shim's size, as Desktop's CLI is, so "original-sized" and "shim-sized"
+// mean here what they mean on a real install.
 const fakeOriginalSource = `package main
 
 import (
@@ -22,12 +25,14 @@ import (
 	"os"
 )
 
+var padding = [8 << 20]byte{1}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
 		fmt.Println("9.9.9 (Fake CLI)")
 		return
 	}
-	fmt.Println("fake cli")
+	fmt.Println("fake cli", padding[len(os.Args)])
 }
 `
 
@@ -91,7 +96,11 @@ func TestEndToEndOnARealBundle(t *testing.T) {
 
 	home, _ := sandbox(t)
 	runTool = execTool
-	minOriginalSize = 1
+	// Between the two stand-ins, as 50 MB sits between the shim and Desktop's CLI.
+	minOriginalSize = (fileSize(t, original) + fileSize(t, shim)) / 2
+	if fileSize(t, original) <= minOriginalSize || fileSize(t, shim) > minOriginalSize {
+		t.Fatalf("stand-ins too close in size: original %d, shim %d", fileSize(t, original), fileSize(t, shim))
+	}
 
 	ent := filepath.Join(work, "entitlements.plist")
 	write(t, ent, e2eEntitlements, 0o644)
@@ -111,7 +120,16 @@ func TestEndToEndOnARealBundle(t *testing.T) {
 	}
 	tg := targets[0]
 
+	// The stand-in is signed ad hoc, as nothing here can sign with a team identity. Step 1
+	// must read that from the real codesign and refuse it before touching anything.
 	var out bytes.Buffer
+	if _, err := Install(tg, shim, &out); err == nil || stepOf(t, err) != "check" || !strings.Contains(err.Error(), "signed ad hoc") {
+		t.Fatalf("Install of an ad hoc original = %v, want a check refusal\n%s", err, out.String())
+	}
+	sameTree(t, "after refusing an ad hoc original", before, snapshot(t, root))
+	requireTeamSignature = false
+
+	out.Reset()
 	if action, err := Install(tg, shim, &out); err != nil || action != actionInstalled {
 		t.Fatalf("Install = %q, %v\n%s", action, err, out.String())
 	}
@@ -150,6 +168,106 @@ func TestEndToEndOnARealBundle(t *testing.T) {
 	}
 	sameTree(t, "after rollback", before, snapshot(t, root))
 	mustRun(t, codesignTool, "-v", "--deep", "--strict", app)
+	stepHook = nil
+
+	// Every way a version directory can be left half done must come back byte for byte
+	// through install (which recovers it) and uninstall.
+	recoverCases := []struct {
+		name  string
+		leave func(t *testing.T)
+	}{
+		{"killed after the swap", func(t *testing.T) {
+			stepHook = killAfter("swap")
+			defer func() { stepHook = nil }()
+			mustPanic(t, func() { Install(tg, shim, nil) })
+		}},
+		{"original claude put back under the record", func(t *testing.T) {
+			mustInstall(t, tg, shim)
+			write(t, exe, readFile(t, filepath.Join(backupApp(tg.Key), "Contents", "MacOS", "claude")), 0o755)
+		}},
+		{"an earlier tool moved claude.real back and re-signed", func(t *testing.T) {
+			mustInstall(t, tg, shim)
+			if err := os.Rename(tg.realPath(), exe); err != nil {
+				t.Fatal(err)
+			}
+			mustRun(t, codesignTool, "-f", "-s", "-", "--options", "runtime", "--entitlements", ent, app)
+		}},
+		{"uninstall killed after claude was restored", func(t *testing.T) {
+			mustInstall(t, tg, shim)
+			runTool = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+				if name == cpTool && strings.HasSuffix(args[len(args)-1], "CodeResources.restore.staged") {
+					panic("killed")
+				}
+				return execTool(ctx, name, args...)
+			}
+			defer func() { runTool = execTool }()
+			mustPanic(t, func() { Uninstall(tg, nil) })
+			if !exists(tg.realPath()) || !exists(tg.recordPath()) || readFile(t, exe) == readFile(t, shim) {
+				t.Fatal("the kill did not leave the original claude beside claude.real and the record")
+			}
+		}},
+	}
+	for _, c := range recoverCases {
+		t.Run(c.name, func(t *testing.T) {
+			c.leave(t)
+			if _, ok, _ := tg.Installed(); ok {
+				t.Fatal("a half-done directory reads as installed")
+			}
+			var out bytes.Buffer
+			if action, err := Install(tg, shim, &out); err != nil || action != actionInstalled {
+				t.Fatalf("Install = %q, %v\n%s", action, err, out.String())
+			}
+			if !strings.Contains(out.String(), "  recover ") {
+				t.Errorf("no recover step:\n%s", out.String())
+			}
+			checkInstalled(t, tg)
+			out.Reset()
+			if err := Uninstall(tg, &out); err != nil {
+				t.Fatalf("Uninstall: %v\n%s", err, out.String())
+			}
+			sameTree(t, "after recover, install and uninstall", before, snapshot(t, root))
+			mustRun(t, codesignTool, "-v", "--deep", "--strict", app)
+		})
+	}
+
+	// A damaged backup: uninstall falls back to moving claude.real back with the real
+	// codesign, and the next install replaces the backup instead of trusting it.
+	mustInstall(t, tg, shim)
+	write(t, filepath.Join(backupApp(tg.Key), "Contents", "Info.plist"), "damaged", 0o644)
+	out.Reset()
+	if err := Uninstall(tg, &out); err != nil || !strings.Contains(out.String(), "moving claude.real back instead") {
+		t.Fatalf("Uninstall with a damaged backup = %v\n%s", err, out.String())
+	}
+	mustRun(t, codesignTool, "-v", "--deep", "--strict", app)
+	if got := mustRun(t, exe, "--version"); !strings.Contains(got, "9.9.9 (Fake CLI)") {
+		t.Errorf("moved-back CLI --version = %q", got)
+	}
+	movedBack := snapshot(t, root)
+	out.Reset()
+	if _, err := Install(tg, shim, &out); err != nil || !strings.Contains(out.String(), "did not match its manifest") {
+		t.Fatalf("Install over a damaged backup = %v\n%s", err, out.String())
+	}
+	if err := Uninstall(tg, nil); err != nil {
+		t.Fatal(err)
+	}
+	sameTree(t, "after replacing the damaged backup", movedBack, snapshot(t, root))
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Size()
+}
+
+func mustInstall(t *testing.T, tg Target, shim string) {
+	t.Helper()
+	var out bytes.Buffer
+	if _, err := Install(tg, shim, &out); err != nil {
+		t.Fatalf("Install: %v\n%s", err, out.String())
+	}
 }
 
 // codesign -d -v prints the flags as, for example, "flags=0x10002(adhoc,runtime)".

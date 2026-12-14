@@ -19,7 +19,7 @@ func TestBusyLockGivesUp(t *testing.T) {
 	home, _ := sandbox(t)
 	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
 	before := snapshot(t, tg.Root)
-	unlock, err := lockTarget(tg.Key)
+	unlock, err := lockTarget(tg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,27 +37,35 @@ func TestBusyLockGivesUp(t *testing.T) {
 	if err := Uninstall(tg, nil); !errors.Is(err, ErrBusy) {
 		t.Errorf("Uninstall = %v, want ErrBusy", err)
 	}
-	sameTree(t, "while busy", before, snapshot(t, tg.Root))
+	// Only the holder's lock file is new.
+	busy := snapshot(t, tg.Root)
+	delete(busy, ".souffleur.lock")
+	sameTree(t, "while busy", before, busy)
 
-	held, pid, since := lockHolder(lockPath(tg.Key))
+	held, _, pid, since := lockHolder(lockPath(tg))
 	if !held || pid == 0 || since.IsZero() {
 		t.Errorf("lockHolder = %v, %d, %v", held, pid, since)
 	}
-	unlock()
-	if held, _, _ := lockHolder(lockPath(tg.Key)); held {
-		t.Error("lock still held after unlock")
+	if lockPath(tg) != filepath.Join(tg.Root, ".souffleur.lock") {
+		t.Errorf("lock path %s, want <root>/.souffleur.lock", lockPath(tg))
 	}
+	unlock()
+	if held, exists, _, _ := lockHolder(lockPath(tg)); held || exists {
+		t.Errorf("after unlock: held %v, file there %v; want neither", held, exists)
+	}
+	sameTree(t, "after unlock", before, snapshot(t, tg.Root))
 }
 
 func TestLockWaitsForTheHolder(t *testing.T) {
-	sandbox(t)
-	unlock, err := lockTarget("k")
+	home, _ := sandbox(t)
+	path := filepath.Join(home, "k.lock")
+	unlock, err := lockFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	time.AfterFunc(100*time.Millisecond, unlock)
 	start := time.Now()
-	unlock2, err := lockTarget("k")
+	unlock2, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("second lock: %v", err)
 	}
@@ -110,11 +118,11 @@ func TestConcurrentInstallsOfOneTarget(t *testing.T) {
 // TestLockHelperProcess is not a test: TestLockAcrossProcesses starts the test binary
 // with it to hold a lock from another process.
 func TestLockHelperProcess(t *testing.T) {
-	key := os.Getenv("SOUFFLEUR_TEST_HOLD_LOCK")
-	if key == "" {
+	path := os.Getenv("SOUFFLEUR_TEST_HOLD_LOCK")
+	if path == "" {
 		t.Skip("helper for TestLockAcrossProcesses")
 	}
-	if _, err := lockTarget(key); err != nil {
+	if _, err := lockFile(path); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
@@ -126,9 +134,10 @@ func TestLockHelperProcess(t *testing.T) {
 // Two Desktop sessions starting at once run two hook processes. A process that dies
 // holding the lock (the hook's time limit kills it) must not leave the target locked.
 func TestLockAcrossProcesses(t *testing.T) {
-	sandbox(t)
+	home, _ := sandbox(t)
+	path := filepath.Join(home, "k.lock")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestLockHelperProcess$")
-	cmd.Env = append(os.Environ(), "SOUFFLEUR_TEST_HOLD_LOCK=k")
+	cmd.Env = append(os.Environ(), "SOUFFLEUR_TEST_HOLD_LOCK="+path)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -148,31 +157,42 @@ func TestLockAcrossProcesses(t *testing.T) {
 	}
 
 	lockWait = 100 * time.Millisecond
-	if _, err := lockTarget("k"); !errors.Is(err, ErrBusy) {
+	if _, err := lockFile(path); !errors.Is(err, ErrBusy) {
 		t.Errorf("lock held by another process: %v, want ErrBusy", err)
 	}
-	if held, pid, _ := lockHolder(lockPath("k")); !held || pid != cmd.Process.Pid {
+	if held, _, pid, _ := lockHolder(path); !held || pid != cmd.Process.Pid {
 		t.Errorf("lockHolder = %v, pid %d, want the helper's %d", held, pid, cmd.Process.Pid)
 	}
 
 	cmd.Process.Kill()
 	cmd.Wait()
-	unlock, err := lockTarget("k")
+	// The killed holder never removed its file; the next holder takes it over and removes it.
+	if held, exists, _, _ := lockHolder(path); held || !exists {
+		t.Errorf("after the kill: held %v, file there %v; want a file nobody holds", held, exists)
+	}
+	unlock, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("lock after its holder was killed: %v", err)
 	}
 	unlock()
+	if exists(path) {
+		t.Error("the lock file survived its holder's unlock")
+	}
 }
 
 func TestLockFailureIsAStepError(t *testing.T) {
 	home, _ := sandbox(t)
 	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
-	// A config directory that is a file cannot hold state/locks.
-	blocker := filepath.Join(home, "not-a-dir")
-	write(t, blocker, "x", 0o644)
-	t.Setenv("SOUFFLEUR_DIR", blocker)
+	// The lock lives in the version directory; one Desktop has removed cannot hold it, and
+	// taking the lock must not create it again.
+	if err := os.RemoveAll(filepath.Dir(tg.Root)); err != nil {
+		t.Fatal(err)
+	}
 	_, err := Install(tg, fakeSelf(t, home), nil)
-	if err == nil || errors.Is(err, ErrBusy) || stepOf(t, err) != "lock" {
-		t.Fatalf("Install = %v, want a lock step error", err)
+	if err == nil || errors.Is(err, ErrBusy) || stepOf(t, err) != "lock" || !strings.Contains(err.Error(), "is gone") {
+		t.Fatalf("Install = %v, want a lock step error saying the directory is gone", err)
+	}
+	if exists(tg.Root) {
+		t.Error("taking the lock recreated the version directory")
 	}
 }

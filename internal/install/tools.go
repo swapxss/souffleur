@@ -30,9 +30,20 @@ var (
 	// our shim is a few MB, so this tells an original from a leftover shim.
 	minOriginalSize int64 = 50_000_000
 
+	// requireTeamSignature makes step 1 refuse a claude that carries no team identifier.
+	// Desktop's download is signed by its developer; one signed ad hoc was re-signed by some
+	// tool, and backing it up as "the original" would make uninstall give back the wrong
+	// bytes. Tests whose stand-in originals are signed ad hoc turn it off.
+	requireTeamSignature = true
+
 	preflightTimeout = 10 * time.Second
 	toolTimeout      = 2 * time.Minute
 	lockWait         = 5 * time.Second
+
+	// rollbackGrace is how far past Deadline a rollback's own tools may run. The forward
+	// steps stop at Deadline so there is time left to undo them; the hook sets Deadline
+	// five seconds before Claude Code's timeout, and the rollback must fit in that gap.
+	rollbackGrace = 4 * time.Second
 
 	// runTool runs one external command and returns what it printed on each stream.
 	runTool = execTool
@@ -41,6 +52,27 @@ var (
 	// every step in turn after the step has changed the tree, the worst case for rollback.
 	stepHook func(step string) error
 )
+
+// errOutOfTime is returned for a tool that was not started, or was stopped, because the
+// run reached its deadline (Deadline, plus rollbackGrace during a rollback).
+var errOutOfTime = errors.New("stopped: the time this run was given ran out")
+
+// runContext is the context a run's steps use: it ends at Deadline plus grace, or never
+// when Deadline is not set.
+func runContext(grace time.Duration) (context.Context, context.CancelFunc) {
+	if Deadline.IsZero() {
+		return context.WithCancel(context.Background())
+	}
+	return context.WithDeadline(context.Background(), Deadline.Add(grace))
+}
+
+// timeLeft cuts d to what is left before Deadline; it is never negative.
+func timeLeft(d time.Duration) time.Duration {
+	if !Deadline.IsZero() {
+		d = min(d, time.Until(Deadline))
+	}
+	return max(d, 0)
+}
 
 func execTool(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -71,17 +103,29 @@ func (e *toolError) Unwrap() error { return e.err }
 
 // tool runs name with a time limit and returns its stdout; on failure the error carries the
 // command line and everything it printed.
-func tool(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
+func tool(ctx context.Context, name string, args ...string) ([]byte, error) {
+	stdout, _, err := toolOutput(ctx, name, args...)
+	return stdout, err
+}
+
+// toolOutput is tool that also returns what the command printed on stderr.
+func toolOutput(parent context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
+	if parent.Err() != nil {
+		return nil, nil, &toolError{cmd: commandLine(name, args), err: errOutOfTime}
+	}
+	ctx, cancel := context.WithTimeout(parent, toolTimeout)
 	defer cancel()
-	stdout, stderr, err := runTool(ctx, name, args...)
+	stdout, stderr, err = runTool(ctx, name, args...)
 	if err != nil {
-		if ctx.Err() != nil {
+		switch {
+		case parent.Err() != nil:
+			err = fmt.Errorf("%w (%v)", errOutOfTime, err)
+		case ctx.Err() != nil:
 			err = fmt.Errorf("no result within %s (%v)", toolTimeout, err)
 		}
-		return stdout, &toolError{cmd: commandLine(name, args), err: err, output: joinOutput(stderr, stdout)}
+		return stdout, stderr, &toolError{cmd: commandLine(name, args), err: err, output: joinOutput(stderr, stdout)}
 	}
-	return stdout, nil
+	return stdout, stderr, nil
 }
 
 func commandLine(name string, args []string) string {
@@ -109,44 +153,75 @@ func joinOutput(streams ...[]byte) string {
 // costs nothing on APFS; if that fails it falls back to a plain copy and reports both
 // failures when the plain copy fails too. GNU cp reads -c as something else, so Linux
 // only gets the plain copy.
-func cloneFile(src, dst string) error {
-	return copyWithCp(dst, "-p", src, dst)
+func cloneFile(ctx context.Context, src, dst string) error {
+	return copyWithCp(ctx, dst, "-p", src, dst)
 }
 
 // cloneTree copies a directory tree the same way.
-func cloneTree(src, dst string) error {
-	return copyWithCp(dst, "-R", "-p", src, dst)
+func cloneTree(ctx context.Context, src, dst string) error {
+	return copyWithCp(ctx, dst, "-R", "-p", src, dst)
 }
 
-func copyWithCp(dst string, args ...string) error {
+func copyWithCp(ctx context.Context, dst string, args ...string) error {
 	if runtime.GOOS == "darwin" {
-		_, cloneErr := tool(cpTool, append([]string{"-c"}, args...)...)
-		if cloneErr == nil {
-			return nil
+		_, cloneErr := tool(ctx, cpTool, append([]string{"-c"}, args...)...)
+		if cloneErr == nil || errors.Is(cloneErr, errOutOfTime) {
+			return cloneErr
 		}
 		if err := os.RemoveAll(dst); err != nil {
 			return errors.Join(cloneErr, err)
 		}
-		if _, err := tool(cpTool, args...); err != nil {
+		if _, err := tool(ctx, cpTool, args...); err != nil {
 			return errors.Join(cloneErr, err)
 		}
 		return nil
 	}
-	_, err := tool(cpTool, args...)
+	_, err := tool(ctx, cpTool, args...)
 	return err
 }
 
 // sign signs path ad hoc with the hardened runtime and the given entitlements, the way
 // Desktop's own CLI is signed apart from the identity.
-func sign(path, entitlements string) error {
-	_, err := tool(codesignTool, "-f", "-s", "-", "--options", "runtime", "--entitlements", entitlements, path)
+func sign(ctx context.Context, path, entitlements string) error {
+	_, err := tool(ctx, codesignTool, "-f", "-s", "-", "--options", "runtime", "--entitlements", entitlements, path)
 	return err
 }
 
 // verifyBundle is the check some tools use to decide whether a bundle is intact.
-func verifyBundle(app string) error {
-	_, err := tool(codesignTool, "-v", "--deep", "--strict", app)
+func verifyBundle(ctx context.Context, app string) error {
+	_, err := tool(ctx, codesignTool, "-v", "--deep", "--strict", app)
 	return err
+}
+
+// teamIdentifier returns the team identifier exe is signed with, "" when it is signed ad
+// hoc or by Apple's platform (codesign -dv prints "TeamIdentifier=not set" for both).
+// An unsigned file is an error.
+func teamIdentifier(ctx context.Context, exe string) (string, error) {
+	stdout, stderr, err := toolOutput(ctx, codesignTool, "-dv", exe)
+	if err != nil {
+		return "", err
+	}
+	return parseTeamIdentifier(string(stderr) + "\n" + string(stdout)), nil
+}
+
+// parseTeamIdentifier reads codesign -dv's report, one "Key=value" per line.
+func parseTeamIdentifier(report string) string {
+	team, adhoc := "", false
+	for _, line := range strings.Split(report, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch k {
+		case "TeamIdentifier":
+			if v != "not set" {
+				team = v
+			}
+		case "Signature":
+			adhoc = adhoc || v == "adhoc"
+		}
+	}
+	if adhoc {
+		return ""
+	}
+	return team
 }
 
 const emptyPlist = `<?xml version="1.0" encoding="UTF-8"?>
@@ -158,8 +233,8 @@ const emptyPlist = `<?xml version="1.0" encoding="UTF-8"?>
 // and how many keys it holds. A signed file without entitlements gives an empty plist; an
 // unsigned one is an error, because re-signing it without the entitlements Desktop's CLI
 // needs would give a binary the hardened runtime kills.
-func extractEntitlements(exe string) (path string, keys int, err error) {
-	out, err := tool(codesignTool, "-d", "--entitlements", "-", "--xml", exe)
+func extractEntitlements(ctx context.Context, exe string) (path string, keys int, err error) {
+	out, err := tool(ctx, codesignTool, "-d", "--entitlements", "-", "--xml", exe)
 	if err != nil {
 		return "", 0, err
 	}
@@ -183,15 +258,20 @@ var versionPattern = regexp.MustCompile(`[0-9]+\.[0-9]+`)
 
 // preflight runs a staged shim with --version. The shim finds the real CLI beside it and
 // execs it, so a pass means both start.
-func preflight(staged string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), preflightTimeout)
+func preflight(parent context.Context, staged string) (string, error) {
+	cmd := commandLine(staged, []string{"--version"})
+	if parent.Err() != nil {
+		return "", &toolError{cmd: cmd, err: errOutOfTime}
+	}
+	ctx, cancel := context.WithTimeout(parent, preflightTimeout)
 	defer cancel()
 	stdout, stderr, err := runTool(ctx, staged, "--version")
-	cmd := commandLine(staged, []string{"--version"})
-	if ctx.Err() != nil {
+	switch {
+	case parent.Err() != nil:
+		return "", &toolError{cmd: cmd, err: errOutOfTime}
+	case ctx.Err() != nil:
 		return "", fmt.Errorf("%s did not finish within %s", cmd, preflightTimeout)
-	}
-	if err != nil {
+	case err != nil:
 		return "", &toolError{cmd: cmd, err: err, output: joinOutput(stderr, stdout)}
 	}
 	if !versionPattern.Match(stdout) {

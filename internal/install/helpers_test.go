@@ -127,9 +127,25 @@ func copyOne(src, dst string) error {
 
 const fakeEntitlements = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>`
 
+// fakeTeam is the team identifier the fake codesign reports for a file it did not sign
+// itself, which is how the stand-in originals look like Desktop's developer-signed CLI.
+const fakeTeam = "FAKETEAM01"
+
 func fakeCodesign(args []string) ([]byte, []byte, error) {
 	path := args[len(args)-1]
 	switch args[0] {
+	case "-dv":
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, []byte(path + ": No such file or directory"), errors.New("exit status 1")
+		}
+		report := "Executable=" + path + "\nIdentifier=claude\nFormat=Mach-O thin (arm64)\n"
+		if strings.Contains(string(b), "#fake-signature") {
+			report += "CodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n"
+		} else {
+			report += "Authority=Developer ID Application: Example (" + fakeTeam + ")\nTeamIdentifier=" + fakeTeam + "\n"
+		}
+		return nil, []byte(report), nil
 	case "-d":
 		if _, err := os.Stat(path); err != nil {
 			return nil, []byte(path + ": No such file or directory"), errors.New("exit status 1")
@@ -169,10 +185,14 @@ func sandbox(t *testing.T) (home string, tools *fakeTools) {
 	savedRun, savedMin, savedPre, savedWait := runTool, minOriginalSize, preflightTimeout, lockWait
 	savedHook, savedDesk, savedSSH, savedBuild := stepHook, scanDesktop, scanSSH, build.Version
 	savedSelf, savedStale := selfExe, staleLockAge
+	savedTeam, savedDeadline, savedTool, savedGrace := requireTeamSignature, Deadline, toolTimeout, rollbackGrace
+	savedDesktopRoot, savedSSHRoot := desktopRoot, sshRoot
 	t.Cleanup(func() {
 		runTool, minOriginalSize, preflightTimeout, lockWait = savedRun, savedMin, savedPre, savedWait
 		stepHook, scanDesktop, scanSSH, build.Version = savedHook, savedDesk, savedSSH, savedBuild
 		selfExe, staleLockAge = savedSelf, savedStale
+		requireTeamSignature, Deadline, toolTimeout, rollbackGrace = savedTeam, savedDeadline, savedTool, savedGrace
+		desktopRoot, sshRoot = savedDesktopRoot, savedSSHRoot
 	})
 
 	tools = &fakeTools{version: "1.2.3 (fake CLI)\n"}
@@ -181,6 +201,8 @@ func sandbox(t *testing.T) (home string, tools *fakeTools) {
 	scanDesktop, scanSSH = true, true
 	build.Version = "1.0.0+test"
 	stepHook = nil
+	requireTeamSignature = true // the fake codesign reports a team for every file it did not sign
+	Deadline = time.Time{}
 	return home, tools
 }
 
@@ -346,6 +368,60 @@ func failHookAt(step string) func(string) error {
 		}
 		return nil
 	}
+}
+
+// backupApp is the copy of claude.app in this config directory's backup of key.
+func backupApp(key string) string { return filepath.Join(backupDir(key), "claude.app") }
+
+// hasBackup reports whether this config directory holds a backup of key whose manifest
+// loads.
+func hasBackup(key string) bool {
+	_, err := loadManifestAt(backupDir(key), key)
+	return err == nil
+}
+
+// putBackOriginal restores the bundle from its backup and leaves the record, the state
+// Desktop restoring its bundle under our record leaves.
+func putBackOriginal(t *testing.T, tg Target) {
+	t.Helper()
+	m, err := loadManifestAt(backupDir(tg.Key), tg.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := restoreTree(context.Background(), tg.App, &backup{dir: backupDir(tg.Key), m: m}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// adHocSign signs path the way the fake codesign does: the bytes change and codesign -dv
+// then reports no team.
+func adHocSign(t *testing.T, path string) {
+	t.Helper()
+	if _, _, err := fakeCodesign([]string{"-f", "-s", "-", "--options", "runtime", "--entitlements", "x", path}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// killAfter stands in for the process being killed right after step: the panic skips the
+// rollback the way a kill would, while deferred unlocks run the way the kernel drops a
+// dead process's flock.
+func killAfter(step string) func(string) error {
+	return func(s string) error {
+		if s == step {
+			panic("killed after " + step)
+		}
+		return nil
+	}
+}
+
+func mustPanic(t *testing.T, f func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("the simulated kill did not happen")
+		}
+	}()
+	f()
 }
 
 func stepOf(t *testing.T, err error) string {
