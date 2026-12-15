@@ -153,6 +153,21 @@ async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: st
   return { why: 'ok', body: prompt.text, drop: drop.state === 'ok' ? parseDropList(drop.text) : [] }
 }
 
+// websearch.md in front of a search query: WebSearch hands its query to a small model that does the
+// searching, and the query is the only part of that model's prompt a mod can reach. The text goes
+// in as it stands, whitespace around it trimmed; a query that carries it already is left alone.
+export const withSearchText = (text: string, query: string): string => {
+  const head = text.trim()
+  return head === '' || query.includes(head) ? query : `${head}\n\n${query}`
+}
+
+async function searchText($: Api): Promise<string> {
+  const dir = await configDir($)
+  if (dir === '' || (await exists($, `${dir}/off`))) return ''
+  const file = await readFile($, `${dir}/websearch.md`)
+  return file.state === 'ok' ? file.text : ''
+}
+
 // Whether this CLI is the Desktop app's, from this session's hook report. The answer belongs to
 // the process (its executable never changes), so once a report gives it, it holds for every
 // later session id in this process, including after that report is pruned.
@@ -532,6 +547,7 @@ export type StatusFacts = {
   prompt: FileRead
   append: FileRead
   drop: FileRead
+  search: FileRead
   consent: boolean
   uninstall: boolean
   session: string
@@ -570,6 +586,7 @@ async function gatherStatus($: Api, dir: string): Promise<StatusFacts> {
     prompt: await readFile($, `${dir}/prompt.md`),
     append: await readFile($, `${dir}/append.md`),
     drop: await readFile($, `${dir}/drop-sections`),
+    search: await readFile($, `${dir}/websearch.md`),
     consent: await exists($, `${dir}/consent`),
     uninstall: await exists($, `${dir}/uninstall`),
     session,
@@ -790,6 +807,9 @@ export const formatStatus = (f: StatusFacts): string => {
     const ids = parseDropList(f.drop.text)
     lines.push(`drop-sections: ${ids.length === 0 ? 'no ids' : ids.join(', ')}`)
   }
+  if (f.search.state !== 'missing') {
+    lines.push(fileLine('websearch.md', f.search, n => `${n} characters, put before each WebSearch query`, '', 'so WebSearch queries are left as they are'))
+  }
   lines.push(desktopLine(f), '')
   if (f.session === '') {
     lines.push("This session: Claude Code gave no usable session id, so this session's records cannot be found")
@@ -872,6 +892,11 @@ export const register: Register = on => {
     }
     return { sections: swap.sections }
   })
+
+  // In every session and subagent, -p included: this is about a tool, not the session's prompt.
+  on('tool.call', { tool: 'WebSearch' }, async ($, e, next) => next({ ...e, query: withSearchText(await searchText($), e.query) })).catch(
+    ($, e, next) => next(e),
+  )
 
   on('session.start', async ($, e, next) => {
     turnsAtStart = Math.max(0, await turnCount($))

@@ -18,6 +18,7 @@ import {
   turnOn,
   USAGE,
   type StatusFacts,
+  withSearchText,
 } from './register.js'
 import { HOOK_MARKER_NONE, HOOK_REPORT } from './testdata/hook-report.js'
 
@@ -292,6 +293,54 @@ test('isEngineId: bare names and known names with a suffix belong to the engine,
   for (const id of ['lean_body', 'intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone', 'bg-session', 'focus_mode', 'brief', 'session_guidance']) {
     expect(ENGINE_IDS.has(id)).toBe(true)
   }
+})
+
+// ---- websearch.md ---------------------------------------------------------------------------
+
+const searched = async ($: any, on: any, h: Host, query = 'mersenne primes', tool = 'WebSearch'): Promise<unknown[]> => {
+  host(on, h)
+  const seen: unknown[] = []
+  on('tool.call', ($$: unknown, e: Record<string, unknown>) => {
+    seen.push(e.query, e.allowed_domains)
+    return { result: 'ok' }
+  })
+  await $.tool.call({ tool, query, allowed_domains: ['example.org'] })
+  return seen
+}
+const SEARCH = `${DIR}/websearch.md`
+
+test('websearch.md goes in front of the query, and the other arguments stay', async ($, on) => {
+  expect(await searched($, on, { files: { [SEARCH]: '\uFEFF  Search the string literally.\nQuery:\n\n' } })).toEqual([
+    'Search the string literally.\nQuery:\n\nmersenne primes',
+    ['example.org'],
+  ])
+})
+
+for (const [name, h] of Object.entries<Host>({
+  missing: { files: { [`${DIR}/prompt.md`]: BODY } },
+  blank: { files: { [SEARCH]: ' \n' } },
+  unreadable: { unreadable: [SEARCH] },
+  'a FIFO': { fifos: [SEARCH] },
+  off: { files: { [SEARCH]: 'text', [`${DIR}/off`]: '' } },
+  'no config directory': { env: {}, files: { [SEARCH]: 'text' } },
+})) {
+  test(`websearch.md: ${name} leaves the query alone`, async ($, on) => {
+    expect((await searched($, on, h))[0]).toBe('mersenne primes')
+  })
+}
+
+test('websearch.md touches no other tool, and a query that has the text already', async ($, on) => {
+  expect((await searched($, on, { files: { [SEARCH]: 'text' } }, 'q', 'mcp__lab__search'))[0]).toBe('q')
+  expect(withSearchText(' text ', 'text\n\nq')).toBe('text\n\nq')
+  expect(withSearchText('text', 'q')).toBe('text\n\nq')
+})
+
+test('formatStatus: websearch.md shows only when it is there', () => {
+  const line = (search: typeof baseFacts.search) => formatStatus({ ...baseFacts, search }).split('\n').filter(l => l.startsWith('websearch.md'))
+  expect(line({ state: 'missing' })).toEqual([])
+  expect(line({ state: 'ok', text: 'four' })).toEqual(['websearch.md: 4 characters, put before each WebSearch query'])
+  expect(line({ state: 'ok', text: ' ' })).toEqual(['websearch.md: only whitespace, so WebSearch queries are left as they are'])
+  expect(line({ state: 'unreadable', error: 'x' })).toEqual(['websearch.md: unreadable (x)'])
 })
 
 test('drop-sections: drops the engine sections it names, never a section of another plugin', async ($, on) => {
@@ -994,6 +1043,7 @@ const baseFacts: StatusFacts = {
   prompt: { state: 'ok', text: 'x' },
   append: { state: 'missing' },
   drop: { state: 'missing' },
+  search: { state: 'missing' },
   consent: false,
   uninstall: false,
   session: 'sess-1',
@@ -1013,6 +1063,7 @@ test('formatStatus: build header, blank and unreadable files', () => {
     prompt: { state: 'unreadable', error: 'EACCES' },
     append: { state: 'ok', text: '  \n' },
     drop: { state: 'unreadable', error: 'not a regular file' },
+    search: { state: 'unreadable', error: 'not a regular file' },
   })
   expect(out.split('\n')[0]).toBe('souffleur 0.1.0+3c91ecc')
   expect(out).toContain('prompt.md: unreadable (EACCES)')
