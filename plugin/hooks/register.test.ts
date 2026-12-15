@@ -5,6 +5,7 @@ import {
   desktopOn,
   ENGINE_IDS,
   formatStatus,
+  healVerdict,
   isEngineId,
   layoutOf,
   parseCommand,
@@ -16,6 +17,7 @@ import {
   tail,
   turnOff,
   turnOn,
+  unmatchableDrops,
   USAGE,
   type StatusFacts,
   withSearchText,
@@ -307,7 +309,7 @@ test('swap: body text as written, shared sections first, every other section kep
 })
 
 test('swap keeps the session mechanics: background jobs, focus view, the message tool, skills', async ($, on) => {
-  const mechanics = ['communication:send_user_msg', 'session_guidance', 'memory', 'env_info_static', 'bg-session', 'context_management', 'brief', 'focus_mode', 'act_dont_rederive']
+  const mechanics = ['communication', 'session_guidance', 'memory', 'env_info_static', 'bg-session', 'context_management', 'brief', 'focus_mode', 'act_dont_rederive']
   const engine = [sec('lean_body', 'shared'), sec('memory_static', 'shared'), ...mechanics.map(id => sec(id))]
   const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY } })
   const { sections } = await $.prompt.compose(facts(['terminal'], ['lean', 'sdk-preset']))
@@ -315,11 +317,20 @@ test('swap keeps the session mechanics: background jobs, focus view, the message
   expect(record(files).dropped).toEqual(['lean_body'])
 })
 
-test('swap drops the six sections of the full body, with or without an engine suffix', () => {
-  const engine = [...FULL.slice(0, 5), sec('tone:L', 'shared'), sec('memory'), sec('env_info_simple')]
-  const out = swapBody(engine, 'new')
+test('swap drops the six sections of the full body', () => {
+  const out = swapBody(FULL, 'new')
   expect(ids(out.sections)).toEqual(['souffleur:body', 'memory', 'env_info_simple'])
-  expect(out.dropped).toEqual(['intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone:L'])
+  expect(out.dropped).toEqual(['intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone'])
+})
+
+// Another plugin's sections are never the engine's, whatever the plugin is called: one named like
+// an engine body section ('tools', 'tone') adds 'tools:policy', and the swap leaves it where it was.
+test('swap keeps a section of a plugin named like an engine body section, in its place', () => {
+  const engine = [...FULL.slice(0, 5), sec('tone', 'shared'), sec('tools:policy', 'shared'), sec('tone:L', 'shared'), sec('memory'), sec('env_info_simple'), sec('system:note')]
+  const out = swapBody(engine, 'new')
+  expect(ids(out.sections)).toEqual(['tools:policy', 'tone:L', 'souffleur:body', 'memory', 'env_info_simple', 'system:note'])
+  expect(out.dropped).toEqual(['intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone'])
+  expect(out.pluginSections).toEqual(['tools:policy', 'tone:L', 'system:note'])
 })
 
 test('swapBody: an earlier souffleur:body is replaced, not duplicated', () => {
@@ -328,11 +339,15 @@ test('swapBody: an earlier souffleur:body is replaced, not duplicated', () => {
   expect(out.sections[0]?.text).toBe('new')
 })
 
-test('isEngineId: bare names and known names with a suffix belong to the engine, the rest to plugins', () => {
+// The types say "a plugin's own is <plugin>:<name>; a bare name is the engine's", and the engine
+// emits its ids without any ':' (2.1.332 cuts them at the first one; real 2.1.345 compose records hold none).
+test("isEngineId: a bare name is the engine's, every id with a colon is another plugin's, whatever the plugin is called", () => {
   expect(isEngineId('memory')).toBe(true)
   expect(isEngineId('a_new_engine_section')).toBe(true)
-  expect(isEngineId('memory:L')).toBe(true)
-  expect(isEngineId('lean_body:x')).toBe(true)
+  expect(isEngineId('memory:L')).toBe(false)
+  expect(isEngineId('lean_body:x')).toBe(false)
+  expect(isEngineId('tools:policy')).toBe(false)
+  expect(isEngineId('memory:notes')).toBe(false)
   expect(isEngineId('other-mod:body')).toBe(false)
   expect(isEngineId('other:tail')).toBe(false)
   for (const id of ['lean_body', 'intro', 'system', 'doing_tasks', 'actions', 'tools', 'tone', 'bg-session', 'focus_mode', 'brief', 'session_guidance']) {
@@ -411,22 +426,72 @@ test('status while off: websearch.md is not put before queries until /souffleur 
   expect(off({ state: 'unreadable', error: 'x' })).toEqual(['websearch.md: unreadable (x)'])
 })
 
+// While off exists the shim passes everything through, so append.md replaces nothing until /souffleur on.
+test('status while off: append.md does not replace the block Desktop appends until /souffleur on', async ($, on) => {
+  host(on, { files: { [`${DIR}/append.md`]: 'Desktop note.\n', [`${DIR}/off`]: '' } })
+  const lines = (await run($, 'status')).split('\n').filter(l => l.startsWith('append.md'))
+  expect(lines).toEqual(['append.md: 14 characters; the block Desktop appends is left as it is until /souffleur on'])
+  const line = (off: boolean, append: typeof baseFacts.append) => formatStatus({ ...baseFacts, off, append }).split('\n').filter(l => l.startsWith('append.md'))
+  // On, nothing changes.
+  expect(line(false, { state: 'ok', text: 'four' })).toEqual(['append.md: 4 characters, replacing the block Desktop appends'])
+  expect(line(false, { state: 'ok', text: ' \n' })).toEqual(['append.md: only whitespace, so the block Desktop appends is removed'])
+  // Off: a blank file would remove the block once souffleur is on, and until then nothing is removed.
+  expect(line(true, { state: 'ok', text: ' \n' })).toEqual([
+    'append.md: only whitespace, so the block Desktop appends is removed once souffleur is on; until then it is left as it is',
+  ])
+  // A missing or unreadable file reads the same on and off.
+  for (const off of [false, true]) {
+    expect(line(off, { state: 'missing' })).toEqual(['append.md: missing, so the block Desktop appends is left as it is'])
+    expect(line(off, { state: 'unreadable', error: 'x' })).toEqual(['append.md: unreadable (x)'])
+  }
+})
+
 test('drop-sections: drops the engine sections it names, never a section of another plugin', async ($, on) => {
-  const engine = [sec('lean_body', 'shared'), sec('pronouns'), sec('communication:send_user_msg'), sec('memory'), sec('other:tail')]
+  const engine = [sec('lean_body', 'shared'), sec('pronouns'), sec('communication'), sec('memory'), sec('other:tail')]
   const dropText = '\uFEFF# what I do not want\npronouns   # its own comment\n\ncommunication\nother:tail\n'
   const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY, [`${DIR}/drop-sections`]: dropText } })
   const { sections } = await $.prompt.compose(facts(['terminal']))
   expect(ids(sections)).toEqual(['souffleur:body', 'memory', 'other:tail'])
   const rec = record(files)
-  expect(rec.dropped).toEqual(['lean_body', 'pronouns', 'communication:send_user_msg'])
+  expect(rec.dropped).toEqual(['lean_body', 'pronouns', 'communication'])
   expect(rec.pluginSections).toEqual(['other:tail'])
-  expect(await run($, 'status')).toContain('Also dropped (drop-sections): pronouns, communication:send_user_msg')
+  const out = await run($, 'status')
+  expect(out).toContain('Also dropped (drop-sections): pronouns, communication')
+  // other:tail is a line that can never match, and status says so.
+  expect(out).toContain("drop-sections: pronouns, communication, other:tail\n  Warning: other:tail can never match: an id with ':' belongs to another plugin")
 })
 
-test('drop-sections: a suffixed entry drops that id alone', () => {
+// A plugin named like an engine section adds '<name>:<something>'; naming the engine's section
+// in drop-sections, or swapping the body, must leave that plugin's section alone.
+test("drop-sections: a plugin named like an engine section keeps its section, and status lists it as the plugin's", async ($, on) => {
+  const engine = [sec('lean_body', 'shared'), sec('tools:policy', 'shared'), sec('memory'), sec('memory:notes'), sec('other:tail')]
+  const { files } = host(on, { engine, files: { [`${DIR}/prompt.md`]: BODY, [`${DIR}/drop-sections`]: 'memory\n' } })
+  const { sections } = await $.prompt.compose(facts(['terminal']))
+  expect(ids(sections)).toEqual(['tools:policy', 'souffleur:body', 'memory:notes', 'other:tail'])
+  const rec = record(files)
+  expect(rec.dropped).toEqual(['lean_body', 'memory'])
+  expect(rec.pluginSections).toEqual(['tools:policy', 'memory:notes', 'other:tail'])
+  const out = await run($, 'status')
+  expect(out).toContain('Also dropped (drop-sections): memory')
+  expect(out).toContain('Sections other plugins added, sent with it: tools:policy, memory:notes, other:tail')
+  expect(out).not.toContain('can never match')
+})
+
+test('drop-sections: an entry with a colon matches nothing, an exact name drops only that section', () => {
   const engine = [sec('lean_body', 'shared'), sec('memory:L'), sec('memory')]
-  expect(ids(swapBody(engine, 'b', ['memory:L']).sections)).toEqual(['souffleur:body', 'memory'])
-  expect(ids(swapBody(engine, 'b', ['memory']).sections)).toEqual(['souffleur:body'])
+  expect(ids(swapBody(engine, 'b', ['memory:L']).sections)).toEqual(['souffleur:body', 'memory:L', 'memory'])
+  expect(ids(swapBody(engine, 'b', ['memory']).sections)).toEqual(['souffleur:body', 'memory:L'])
+  expect(unmatchableDrops(['memory', 'memory:L', 'tone', 'a:b:c'])).toEqual(['memory:L', 'a:b:c'])
+})
+
+test('status: drop-sections lines that can never match are pointed out, once each', () => {
+  const lines = (text: string) => formatStatus({ ...baseFacts, drop: { state: 'ok', text } }).split('\n').filter(l => l.startsWith('drop-sections') || l.includes('can never match'))
+  expect(lines('pronouns\n')).toEqual(['drop-sections: pronouns'])
+  expect(lines('tone:L\n# c\nmemory:notes # x\n')).toEqual([
+    'drop-sections: tone:L, memory:notes',
+    "  Warning: tone:L, memory:notes can never match: an id with ':' belongs to another plugin, and souffleur never drops those.",
+  ])
+  expect(lines('# nothing\n')).toEqual(['drop-sections: no ids'])
 })
 
 test('parseDropList: one id per line, comments and blank lines skipped', () => {
@@ -704,6 +769,91 @@ test('the body of another mod is kept, recorded and flagged by status', async ($
   expect(out).toContain("Warning: other-mod:body looks like another mod's prompt body, so two bodies go out")
 })
 
+// ---- The prompt a thread sends is the first compose's, not the latest ---------------------------------
+
+const FIRST_VS_LATEST =
+  '  Earlier in this session the prompt was composed as: swapped in. The latest request composed: not swapped: souffleur is off. A thread that is already open keeps the prompt of its first request until it is compacted; prompt_snapshot in the transcript shows what went out.'
+
+const promptBlock = (out: string): string[] => {
+  const lines = out.split('\n')
+  const i = lines.findIndex(l => l.startsWith('Prompt: '))
+  return i < 0 ? [] : lines.slice(i, i + 3)
+}
+
+test('status: /souffleur off in the middle of a session says the open thread still sends what was composed first', async ($, on) => {
+  host(on, { files: { [`${DIR}/prompt.md`]: BODY }, turns: 3 })
+  await $.prompt.compose(facts(['terminal']))
+  expect(await run($, 'off')).toContain('souffleur is off')
+  await $.prompt.compose(facts(['terminal']))
+  const [head, note] = promptBlock(await run($, 'status'))
+  expect(head).toBe('Prompt: not swapped: souffleur is off; layout lean, model claude-test')
+  expect(note).toBe(FIRST_VS_LATEST)
+})
+
+test('status: the prompt composed first and the latest are the same, so nothing more is said', async ($, on) => {
+  host(on, { files: { [`${DIR}/prompt.md`]: BODY }, turns: 3 })
+  await $.prompt.compose(facts(['terminal']))
+  await $.prompt.compose(facts(['terminal'], ['lean', 'skills']))
+  const out = await run($, 'status')
+  expect(out).toContain('Prompt: swapped in; layout lean')
+  expect(out).not.toContain('Earlier in this session')
+})
+
+test('status: a session composed as off first and swapped later says so the other way round', async ($, on) => {
+  const { files } = host(on, { files: { [`${DIR}/prompt.md`]: BODY, [`${DIR}/off`]: '' }, turns: 3 })
+  await $.prompt.compose(facts(['terminal']))
+  // The test kit cannot stub $.fs.remove, so /souffleur on cannot run here; the file goes the way it would.
+  files.delete(`${DIR}/off`)
+  await $.prompt.compose(facts(['terminal']))
+  const [head, note] = promptBlock(await run($, 'status'))
+  expect(head).toBe('Prompt: swapped in; layout lean, model claude-test')
+  expect(note).toBe(
+    '  Earlier in this session the prompt was composed as: not swapped: souffleur is off. The latest request composed: swapped in. A thread that is already open keeps the prompt of its first request until it is compacted; prompt_snapshot in the transcript shows what went out.',
+  )
+})
+
+// A teammate's render and a /context render are not requests the session sends: the first one that is
+// sent is what the thread keeps.
+test('status: a teammate render or a /context render before the first request does not count as the first compose', async ($, on) => {
+  host(on, { files: { [`${DIR}/prompt.md`]: BODY }, turns: 3 })
+  await $.prompt.compose(facts(['terminal'], ['lean', 'analysis']))
+  await $.prompt.compose(facts(['terminal'], ['lean', 'teammate']))
+  expect(await run($, 'off')).toContain('souffleur is off')
+  await $.prompt.compose(facts(['terminal']))
+  const out = await run($, 'status')
+  expect(out).toContain('Prompt: not swapped: souffleur is off')
+  expect(out).not.toContain('Earlier in this session')
+})
+
+test('status: the first compose is kept per session id, so a new id after /clear starts from its own', async ($, on) => {
+  let session = 'before-clear'
+  host(on, { files: { [`${DIR}/prompt.md`]: BODY }, turns: 3, session: () => session })
+  await $.prompt.compose(facts(['terminal']))
+  await run($, 'off')
+  await $.prompt.compose(facts(['terminal']))
+  expect(promptBlock(await run($, 'status'))[1]).toBe(FIRST_VS_LATEST)
+  session = 'after-clear'
+  await $.prompt.compose(facts(['terminal']))
+  const fresh = await run($, 'status')
+  expect(fresh).toContain('This session: after-clear')
+  expect(fresh).not.toContain('Earlier in this session')
+  session = 'before-clear'
+  expect(promptBlock(await run($, 'status'))[1]).toBe(FIRST_VS_LATEST)
+})
+
+test('formatStatus: the first compose is shown only where it differs from the record, and unknown reasons keep their name', () => {
+  const record = (over: Record<string, unknown>) => ({ state: 'ok' as const, value: { why: 'ok', swapped: true, layout: 'lean', model: 'm', ...over } })
+  const note = (first: { swapped: boolean; why: string } | undefined, over: Record<string, unknown>) =>
+    formatStatus({ ...baseFacts, compose: record(over), firstComposed: first }).split('\n').filter(l => l.startsWith('  Earlier in this session'))
+  expect(note(undefined, { why: 'off', swapped: false })).toEqual([])
+  expect(note({ swapped: true, why: 'ok' }, { why: 'ok', swapped: true })).toEqual([])
+  expect(note({ swapped: false, why: 'headless' }, { why: 'headless', swapped: false })).toEqual([])
+  expect(note({ swapped: true, why: 'ok' }, { why: 'blank-prompt', swapped: false })).toEqual([
+    '  Earlier in this session the prompt was composed as: swapped in. The latest request composed: not swapped: prompt.md holds only whitespace. A thread that is already open keeps the prompt of its first request until it is compacted; prompt_snapshot in the transcript shows what went out.',
+  ])
+  expect(note({ swapped: false, why: 'strange' }, { why: 'ok', swapped: true })[0]).toContain('composed as: not swapped (strange). The latest request composed: swapped in.')
+})
+
 // ---- session.start ------------------------------------------------------------------------------
 
 test('session.start registers /souffleur', async ($, on) => {
@@ -763,7 +913,8 @@ test('/souffleur help and unknown subcommands show the usage', async ($, on) => 
 
 test('/souffleur off creates the off file; again says so', async ($, on) => {
   const { files } = host(on)
-  expect(await run($, 'off')).toContain('souffleur is off')
+  // A thread that is already open keeps its prompt, so the switch is promised to new sessions only.
+  expect(await run($, 'off')).toContain("souffleur is off: sessions started from now on get Claude Code's own system prompt")
   expect(files.has(`${DIR}/off`)).toBe(true)
   expect(await run($, 'off')).toBe('souffleur is already off.')
 })
@@ -796,15 +947,112 @@ test('/souffleur desktop on while off: says the install waits for /souffleur on'
   expect(await run($, 'desktop on')).toContain('souffleur is off (/cfg/off exists), so the install waits until /souffleur on.')
 })
 
-test('/souffleur desktop on where the mod cannot delete files: names the heal files to delete', async ($, on) => {
+// What the hook writes to state/heal/<key>.json (internal/hook/heal.go): every successful fresh install
+// writes one too, holding only freshInstalls, so a file that is there does not mean the hook stopped.
+// The tests run at 2026-12-14T05:00Z.
+const HEAL = `${DIR}/state/heal`
+const healJson = (over: Record<string, unknown> = {}, key = '2.1.345-e2e7c90ab5e3') =>
+  `${JSON.stringify({ v: 1, key, at: '2026-12-13T09:00:00Z', ...over }, null, 2)}\n`
+const FAILED_THRICE = { step: 'seal', failures: 3, size: 215000000, build: '0.1.0+3c91ecc', failedAt: '2026-12-13T09:00:00Z' }
+const FAILED_TWICE = { ...FAILED_THRICE, failures: 2 }
+const FRESH_RECENTLY = { freshInstalls: ['2026-12-10T08:00:00Z', '2026-12-12T08:00:00Z'] }
+const FRESH_LONG_AGO = { freshInstalls: ['2026-11-01T08:00:00Z', '2026-11-20T08:00:00Z'] }
+const FRESH_ONCE = { freshInstalls: ['2026-12-13T08:00:00Z'] }
+
+test('/souffleur desktop on where the mod cannot delete files: names the heal files where the hook stopped', async ($, on) => {
   const { files } = host(on, {
-    files: { [`${DIR}/state/heal/2.1.345-e2e7c90ab5e3.json`]: '{}', [`${DIR}/state/heal/2.1.344-aaaaaaaaaaaa.json`]: '{}' },
+    files: {
+      [`${HEAL}/2.1.345-e2e7c90ab5e3.json`]: healJson(FAILED_THRICE),
+      [`${HEAL}/2.1.344-aaaaaaaaaaaa.json`]: healJson(FRESH_RECENTLY, '2.1.344-aaaaaaaaaaaa'),
+    },
   })
   const out = await run($, 'desktop on')
   expect(out).toContain('Desktop: opted in')
-  expect(out).toContain('The hook had stopped retrying 2 Desktop versions, and this version of Claude Code cannot delete files from a mod')
+  expect(out).toContain(
+    'The hook had stopped retrying 2 Desktop versions, and this version of Claude Code cannot delete files from a mod; 2.1.345 can. Delete it by hand to let the hook try again:',
+  )
   expect(out).toContain("rm '/cfg/state/heal/2.1.345-e2e7c90ab5e3.json' '/cfg/state/heal/2.1.344-aaaaaaaaaaaa.json'")
   expect(files.has(`${DIR}/consent`)).toBe(true)
+})
+
+// A CLI below 2.1.345 cannot delete, and every successful fresh install leaves a heal file behind,
+// so a plain install used to be reported as a version the hook had stopped retrying.
+test('/souffleur desktop on where the mod cannot delete files: a heal file that does not make the hook stop is not reported', async ($, on) => {
+  const { files } = host(on, {
+    files: {
+      [`${HEAL}/fresh-once.json`]: healJson(FRESH_ONCE),
+      [`${HEAL}/fresh-long-ago.json`]: healJson(FRESH_LONG_AGO),
+      [`${HEAL}/empty.json`]: '{}',
+      [`${HEAL}/not-json.json`]: '{"v": 1, "fail',
+      [`${HEAL}/notes.txt`]: 'x',
+    },
+    unreadable: [`${HEAL}/unreadable.json`],
+  })
+  const out = await run($, 'desktop on')
+  expect(out).toContain('Desktop: opted in')
+  expect(out).not.toContain('The hook had')
+  expect(out).not.toContain('rm ')
+  expect(files.has(`${DIR}/consent`)).toBe(true)
+})
+
+test('/souffleur desktop on where the mod cannot delete files: a heal file still counting failures says so, not that the hook stopped', async ($, on) => {
+  host(on, {
+    files: {
+      [`${HEAL}/a.json`]: healJson(FAILED_TWICE, 'a'),
+      [`${HEAL}/b.json`]: healJson({ ...FAILED_TWICE, failures: 1 }, 'b'),
+    },
+  })
+  const out = await run($, 'desktop on')
+  expect(out).toContain(
+    'The hook had been counting failed installs of 2 Desktop versions, and this version of Claude Code cannot delete files from a mod; 2.1.345 can. Delete it by hand to start its count over:',
+  )
+  expect(out).toContain("rm '/cfg/state/heal/a.json' '/cfg/state/heal/b.json'")
+  expect(out).not.toContain('stopped retrying')
+})
+
+test('/souffleur desktop on where the mod cannot delete files: stopped and counting heal files are named together, the rest left out', async ($, on) => {
+  host(on, {
+    files: {
+      [`${HEAL}/stopped.json`]: healJson(FAILED_THRICE, 'stopped'),
+      [`${HEAL}/counting.json`]: healJson(FAILED_TWICE, 'counting'),
+      [`${HEAL}/fresh.json`]: healJson(FRESH_ONCE, 'fresh'),
+    },
+  })
+  const out = await run($, 'desktop on')
+  expect(out).toContain('The hook had stopped retrying one Desktop version and been counting failed installs of one Desktop version, and ')
+  expect(out).toContain('Delete it by hand to let the hook try again:')
+  expect(out).toContain("rm '/cfg/state/heal/stopped.json' '/cfg/state/heal/counting.json'")
+  expect(out).not.toContain('fresh.json')
+})
+
+// The hook stops after 3 failures in a row, or when a third fresh install would come within 7 days
+// of the first of the last two (internal/hook/heal.go: backedOff, givesUp).
+test('healVerdict: stopped at 3 failures or a give-up window that is still open, counting below that, nothing for fresh installs alone', () => {
+  const now = Date.UTC(2026, 11, 14, 5, 0, 0)
+  const day = 24 * 60 * 60 * 1000
+  const at = (ms: number) => new Date(ms).toISOString()
+  expect(healVerdict({}, now)).toBe('')
+  expect(healVerdict({ failures: 1 }, now)).toBe('counting')
+  expect(healVerdict({ failures: 2 }, now)).toBe('counting')
+  expect(healVerdict({ failures: 3 }, now)).toBe('stopped')
+  expect(healVerdict({ failures: 7 }, now)).toBe('stopped')
+  expect(healVerdict({ failures: '3' }, now)).toBe('')
+  expect(healVerdict({ failures: 0 }, now)).toBe('')
+  // One fresh install is never a stop; two need the first of them inside the 7 days.
+  expect(healVerdict(FRESH_ONCE, now)).toBe('')
+  expect(healVerdict(FRESH_RECENTLY, now)).toBe('stopped')
+  expect(healVerdict(FRESH_LONG_AGO, now)).toBe('')
+  expect(healVerdict({ freshInstalls: [at(now - 7 * day + 1), at(now - day)] }, now)).toBe('stopped')
+  expect(healVerdict({ freshInstalls: [at(now - 7 * day), at(now - day)] }, now)).toBe('')
+  // The newest two are what counts; an older third is ignored.
+  expect(healVerdict({ freshInstalls: [at(now - 30 * day), at(now - 2 * day), at(now - day)] }, now)).toBe('stopped')
+  // Failures still show where fresh installs say nothing, and a stop wins over counting.
+  expect(healVerdict({ ...FAILED_TWICE, ...FRESH_LONG_AGO }, now)).toBe('counting')
+  expect(healVerdict({ ...FAILED_TWICE, ...FRESH_RECENTLY }, now)).toBe('stopped')
+  // Times the hook could not have written say nothing.
+  expect(healVerdict({ freshInstalls: ['soon', 'later'] }, now)).toBe('')
+  expect(healVerdict({ freshInstalls: 'x' }, now)).toBe('')
+  expect(healVerdict({ freshInstalls: [1, 2] }, now)).toBe('')
 })
 
 test('/souffleur desktop on with a pending uninstall the mod cannot delete: no consent, delete by hand', async ($, on) => {
@@ -1156,6 +1404,7 @@ const baseFacts: StatusFacts = {
   claudecode: false,
   skipped: true,
   recordWrite: undefined,
+  firstComposed: undefined,
   compose: { state: 'missing' },
   report: { state: 'missing' },
   reportPruned: false,
@@ -1188,7 +1437,9 @@ test('formatStatus: an inherited marker, and a shim older than the plugin', () =
   )
 })
 
-test('formatStatus: a newer shim with an unknown marker protocol is not called inherited, and the error shows', () => {
+// Any marker v other than the one this build speaks is unknown-protocol, from a shim older than the
+// plugin as well as a newer one, so the Shim line does not say which.
+test('formatStatus: a shim with an unknown marker protocol is not called inherited or newer, and the error shows', () => {
   // As the hook writes it: the marker's own v, and the reason in the error.
   const out = formatStatus(
     withReport({
@@ -1198,12 +1449,19 @@ test('formatStatus: a newer shim with an unknown marker protocol is not called i
   )
   expect(out).not.toContain('inherited')
   expect(out).toContain('Hook: Desktop CLI 2.1.345-e2e7c90ab5e3: left alone\n  the shim speaks marker protocol v=2;')
-  expect(out).toContain('Shim: a newer shim with marker protocol v=2 runs this session, and souffleur leaves it alone; update the plugin')
+  expect(out).not.toContain('newer shim')
+  expect(out).toContain(
+    'Shim: a shim with marker protocol v=2 runs this session, and souffleur leaves it alone; update the plugin or the shim so both speak the same protocol',
+  )
+  // A shim older than the plugin lands here too.
+  const older = formatStatus(withReport({ marker: { ...REPORT.marker, state: 'unknown-protocol', valid: false, v: 0, build: '0.0.1+aaaaaaa' } }))
+  expect(older).not.toContain('newer')
+  expect(older).toContain('Shim: a shim with marker protocol v=0 runs this session, and souffleur leaves it alone;')
   // A report from a hook that did not write v yet.
   const { v: _v, ...withoutV } = REPORT.marker
-  expect(formatStatus(withReport({ marker: { ...withoutV, state: 'unknown-protocol', valid: false } }))).toContain(
-    'a newer shim with a marker protocol this build does not know runs',
-  )
+  const unnumbered = formatStatus(withReport({ marker: { ...withoutV, state: 'unknown-protocol', valid: false } }))
+  expect(unnumbered).not.toContain('newer shim')
+  expect(unnumbered).toContain('Shim: a shim with a marker protocol this build does not know runs this session')
 })
 
 test('formatStatus: a newer shim with a newer config schema', () => {

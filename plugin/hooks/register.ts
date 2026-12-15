@@ -13,12 +13,11 @@ type Section = PromptComposeSection
 // ---- Section ids ------------------------------------------------------------------------------
 
 // The engine's own section names, read from the section builder of Claude Code 2.1.332 (the
-// ids it composes next to "bg-session") and checked against the prompt.compose types of
-// 2.1.345, where every one of them is still present. Two more sections there take their id
-// from a list (an advisor pairing, a channel) that is empty in 2.1.332, so they are not here.
-// The list only decides who owns an id with a ':' in it (the engine may suffix its own ids,
-// plugins name theirs '<plugin>:<name>'); an id without ':' is always the engine's. Keep it in
-// step with the docs.
+// ids it composes next to "bg-session"). Every id in the compose records of real sessions on
+// 2.1.345 is among them. Two more sections take their id from a list (an advisor pairing, a
+// channel) that is empty in 2.1.332, so they are not here.
+// Nothing consults the list: ownership of an id is read off the id (isEngineId), and it is a
+// record of the names the rules below were checked against.
 export const ENGINE_IDS: ReadonlySet<string> = new Set([
   'bare',
   'lean_body',
@@ -69,24 +68,24 @@ const BODY_IDS: ReadonlySet<string> = new Set(['lean_body', 'intro', 'system', '
 
 const BODY_ID = 'souffleur:body'
 
-// The part of an id before its first ':'.
-const baseOf = (id: string): string => {
-  const i = id.indexOf(':')
-  return i < 0 ? id : id.slice(0, i)
-}
+// An id without ':' is the engine's, one with ':' is another plugin's ('<plugin>:<name>'). The
+// prompt.compose types of 2.1.332 and 2.1.345 say so ("a bare name is the engine's"), and the
+// 2.1.332 engine cuts every id it emits at the first ':'. So a plugin named like an engine
+// section ('tools:policy', 'memory:notes') never has its sections taken for the engine's.
+export const isEngineId = (id: string): boolean => !id.includes(':')
 
-export const isEngineId = (id: string): boolean => !id.includes(':') || ENGINE_IDS.has(baseOf(id))
-
-// drop-sections: one engine id per line, '#' starts a comment. A plain name drops that
-// section whatever suffix the engine gives it; a name with a suffix drops only that id.
+// drop-sections: one engine id per line, matched exactly; '#' starts a comment. A line with ':'
+// names no engine section, so it drops nothing.
 export const parseDropList = (text: string): string[] =>
   text
     .split('\n')
     .map(line => line.replace(/#.*/, '').trim())
     .filter(line => line !== '')
 
-const isDropped = (id: string, drop: readonly string[]): boolean =>
-  isEngineId(id) && (BODY_IDS.has(baseOf(id)) || drop.some(d => d === id || (!d.includes(':') && d === baseOf(id))))
+// The drop-sections lines that can never match, which status points out.
+export const unmatchableDrops = (drop: readonly string[]): string[] => drop.filter(d => !isEngineId(d))
+
+const isDropped = (id: string, drop: readonly string[]): boolean => isEngineId(id) && (BODY_IDS.has(id) || drop.includes(id))
 
 export type Swap = { sections: Section[]; dropped: string[]; pluginSections: string[] }
 
@@ -411,6 +410,12 @@ let lastRecord = ''
 // Per session id this process composed for: '' once its record was written, else why not.
 const recordWrites = new Map<string, string>()
 
+// What this process composed for a session id at the first request that is sent. The engine
+// composes for every request, but a thread that is already open keeps the prompt of its first
+// request until it is compacted, so the latest compose (the record) is not always what goes out.
+export type FirstComposed = { swapped: boolean; why: string }
+const firstComposed = new Map<string, FirstComposed>()
+
 async function writeRecord($: Api, path: string, id: string, rec: Omit<ComposeRecord, 'v' | 'at'>): Promise<void> {
   const key = `${path}\n${JSON.stringify(rec)}`
   if (key === lastRecord && (await exists($, path))) return
@@ -496,20 +501,47 @@ export async function turnOff($: Api, dir: string): Promise<string> {
   return "souffleur is off: sessions started from now on get Claude Code's own system prompt, and the Desktop shim passes everything through. /souffleur on switches it back."
 }
 
+// What a state/heal/<key>.json says about its Desktop version directory (internal/hook/heal.go):
+// 'stopped' when the hook has stopped trying, 'counting' while it counts failures in a row, and ''
+// when the file only holds the times of fresh installs, which every successful fresh install writes.
+export type HealVerdict = 'stopped' | 'counting' | ''
+
+// The hook stops after 3 failures in a row at one step, and stops a third fresh install when the
+// first of the last two was less than 7 days ago. A clock the mod cannot read gives 0, which counts
+// as inside the window.
+const HEAL_STOP_FAILURES = 3
+const HEAL_GIVE_UP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+
+export const healVerdict = (heal: Record<string, unknown>, nowMs: number): HealVerdict => {
+  const failures = typeof heal.failures === 'number' ? heal.failures : 0
+  if (failures >= HEAL_STOP_FAILURES) return 'stopped'
+  const fresh = strings(heal.freshInstalls)
+  const first = fresh.length >= 2 ? Date.parse(fresh[fresh.length - 2] ?? '') : Number.NaN
+  if (!Number.isNaN(first) && nowMs - first < HEAL_GIVE_UP_WINDOW_MS) return 'stopped'
+  return failures > 0 ? 'counting' : ''
+}
+
+type HealLeft = { path: string; verdict: Exclude<HealVerdict, ''> }
+
 // Deletes every state/heal/<key>.json, so a version directory the hook gave up on is tried
-// again. Answers the files still there and why.
-async function clearHeal($: Api, dir: string): Promise<{ left: string[]; why: string }> {
+// again. Answers the files still there that say the hook stopped or is counting failures, and why
+// the last of them stayed.
+async function clearHeal($: Api, dir: string): Promise<{ left: HealLeft[]; why: string }> {
   const heal = `${dir}/state/heal`
-  const left: string[] = []
+  const left: HealLeft[] = []
   let why = ''
   for (const entry of await listDir($, heal)) {
     if (entry.kind !== 'file' || !entry.name.endsWith('.json')) continue
     const path = `${heal}/${entry.name}`
     const failed = await removeFile($, path)
-    if (failed !== '') {
-      left.push(path)
-      why = failed
-    }
+    if (failed === '') continue
+    // A file that stays is only worth a word where it says something: a record that cannot be read
+    // or holds only fresh installs does not make the hook stop.
+    const read = await readJson($, path)
+    const verdict = read.state === 'ok' ? healVerdict(read.value, await now($)) : ''
+    if (verdict === '') continue
+    left.push({ path, verdict })
+    why = failed
   }
   return { left, why }
 }
@@ -532,9 +564,16 @@ export async function desktopOn($: Api, dir: string): Promise<string> {
   lines.push('On a host that Desktop reaches over SSH, run `souffleur install` there instead. /souffleur desktop off undoes it.')
   const heal = await clearHeal($, dir)
   if (heal.left.length > 0) {
+    const stopped = heal.left.filter(h => h.verdict === 'stopped').length
+    const counting = heal.left.length - stopped
+    const versions = (n: number) => (n === 1 ? 'one Desktop version' : `${n} Desktop versions`)
+    const had = [
+      ...(stopped > 0 ? [`stopped retrying ${versions(stopped)}`] : []),
+      ...(counting > 0 ? [`been counting failed installs of ${versions(counting)}`] : []),
+    ].join(' and ')
     lines.push(
-      `The hook had stopped retrying ${heal.left.length === 1 ? 'one Desktop version' : `${heal.left.length} Desktop versions`}, and ${heal.why === NO_REMOVE ? NO_REMOVE : `the record could not be deleted (${heal.why})`}. Delete it by hand to let the hook try again:`,
-      `  rm ${heal.left.map(quote).join(' ')}`,
+      `The hook had ${had}, and ${heal.why === NO_REMOVE ? NO_REMOVE : `the record could not be deleted (${heal.why})`}. Delete it by hand to ${stopped > 0 ? 'let the hook try again' : 'start its count over'}:`,
+      `  rm ${heal.left.map(h => quote(h.path)).join(' ')}`,
     )
   }
   return lines.join('\n')
@@ -579,6 +618,9 @@ export type StatusFacts = {
   // This process composed for this session id: '' when it wrote the record, else why it could
   // not; undefined when it never composed for this id.
   recordWrite: string | undefined
+  // What this process composed for this session id at its first sent request; undefined when it
+  // never composed for this id.
+  firstComposed: FirstComposed | undefined
   compose: JsonRead
   report: JsonRead
   // The report is missing and state/sessions is full of newer ones: it was pruned.
@@ -616,6 +658,7 @@ async function gatherStatus($: Api, dir: string): Promise<StatusFacts> {
     claudecode: await claudecodeOf($),
     skipped: !composedHere && (await turnCount($)) > turnsAtStart,
     recordWrite: recordWrites.get(session),
+    firstComposed: firstComposed.get(session),
     compose: session === '' ? none : await readJson($, `${dir}/state/compose/${session}.json`),
     report,
     reportPruned: report.state === 'missing' && session !== '' && (await reportPruned($, dir)),
@@ -656,6 +699,8 @@ const WHY: Record<Why | 'no-report', string> = {
   'unreadable-prompt': 'not swapped: prompt.md could not be read',
 }
 
+const whyText = (why: string): string => WHY[why as Why | 'no-report'] ?? `not swapped (${why || 'no reason recorded'})`
+
 // Why compose passed a session through as headless. For the claude-desktop entrypoint it looked at
 // CLAUDECODE first and the hook report second (sessionKind).
 const headlessDetail = (f: StatusFacts, entrypoint: string): string => {
@@ -686,9 +731,16 @@ const composeLines = (f: StatusFacts): string[] => {
   const why = str(r.why) as Why | 'no-report'
   const layout = str(r.layout)
   const detail = why === 'headless' ? headlessDetail(f, str(r.entrypoint)) : ''
-  const head = `Prompt: ${WHY[why] ?? `not swapped (${why || 'no reason recorded'})`}${detail}`
+  const head = `Prompt: ${whyText(why)}${detail}`
   const lines = [`${head}; layout ${layout || 'unknown'}, model ${str(r.model) || 'unknown'}`]
-  const extra = strings(r.dropped).filter(id => !BODY_IDS.has(baseOf(id)))
+  // The record is the latest compose; an open thread sends the first one's prompt until it is compacted.
+  const first = f.firstComposed
+  if (first !== undefined && (first.why !== why || first.swapped !== (r.swapped === true))) {
+    lines.push(
+      `  Earlier in this session the prompt was composed as: ${whyText(first.why)}. The latest request composed: ${whyText(why)}. A thread that is already open keeps the prompt of its first request until it is compacted; prompt_snapshot in the transcript shows what went out.`,
+    )
+  }
+  const extra = strings(r.dropped).filter(id => !BODY_IDS.has(id))
   if (extra.length > 0) lines.push(`  Also dropped (drop-sections): ${extra.join(', ')}`)
   const plugins = strings(r.pluginSections)
   if (plugins.length > 0) {
@@ -731,8 +783,10 @@ const markerLines = (report: Record<string, unknown>): string[] => {
     case 'inherited':
       return ["Shim: not in use; the marker in this CLI's environment was inherited from the process that started it"]
     case 'unknown-protocol': {
+      // Any marker v other than the one this build speaks lands here, from a shim newer or older
+      // than the plugin, so neither direction is claimed.
       const v = typeof m.v === 'number' ? ` with marker protocol v=${m.v}` : ' with a marker protocol this build does not know'
-      return [`Shim: a newer shim${v} runs this session, and souffleur leaves it alone; update the plugin`]
+      return [`Shim: a shim${v} runs this session, and souffleur leaves it alone; update the plugin or the shim so both speak the same protocol`]
     }
     case 'newer-schema': {
       const schema = typeof m.schema === 'number' ? ` (${m.schema})` : ''
@@ -827,19 +881,24 @@ export const formatStatus = (f: StatusFacts): string => {
       "so Claude Code's own system prompt goes out",
       "so Claude Code's own system prompt goes out",
     ),
-    fileLine(
-      'append.md',
-      f.append,
-      n => `${n} characters, replacing the block Desktop appends`,
-      'so the block Desktop appends is left as it is',
-      'so the block Desktop appends is removed',
-    ),
   ]
+  // While off exists the shim passes everything through, so the block Desktop appends stays as it is.
+  const appended = f.off
+    ? {
+        ok: (n: number) => `${n} characters; the block Desktop appends is left as it is until /souffleur on`,
+        blank: 'so the block Desktop appends is removed once souffleur is on; until then it is left as it is',
+      }
+    : { ok: (n: number) => `${n} characters, replacing the block Desktop appends`, blank: 'so the block Desktop appends is removed' }
+  lines.push(fileLine('append.md', f.append, appended.ok, 'so the block Desktop appends is left as it is', appended.blank))
   // Absent by default, so only shown when there is one.
   if (f.drop.state === 'unreadable') lines.push(`drop-sections: unreadable (${f.drop.error}), so only the body is dropped`)
   if (f.drop.state === 'ok') {
     const ids = parseDropList(f.drop.text)
     lines.push(`drop-sections: ${ids.length === 0 ? 'no ids' : ids.join(', ')}`)
+    const unmatched = unmatchableDrops(ids)
+    if (unmatched.length > 0) {
+      lines.push(`  Warning: ${unmatched.join(', ')} can never match: an id with ':' belongs to another plugin, and souffleur never drops those.`)
+    }
   }
   if (f.search.state !== 'missing') {
     const used = f.off
@@ -898,6 +957,7 @@ export const register: Register = on => {
     // An in-process teammate's render and a measuring render (/context) are not what this
     // session sends, so they leave its record alone.
     const sent = !e.traits.includes('teammate') && !e.traits.includes('analysis')
+    if (id !== '' && sent && !firstComposed.has(id)) firstComposed.set(id, { swapped: swap !== undefined, why: decision.why })
     if (dir !== '' && id !== '' && sent) {
       await writeRecord($, `${dir}/state/compose/${id}.json`, id, {
         entrypoint,
