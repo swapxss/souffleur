@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -123,9 +122,6 @@ func TestFilterExitsWhenCLIExitsWithStdinOpen(t *testing.T) {
 	filter := r.filterPid()
 	check(t, "stdin open: the CLI exited with its own code", res.code == 9, res)
 	check(t, "stdin open: the filter is gone within 2 seconds", waitGone(filter, 2*time.Second), filter)
-	if runtime.GOOS == "linux" {
-		return // Pdeathsig kills the filter outright there, before it can write a record
-	}
 	recs := r.waitRecords(1, 2*time.Second)
 	if check2(t, "stdin open: the filter wrote its record", len(recs) == 1, len(recs)) {
 		check(t, "stdin open: it saw its parent go", recs[0].End == endParent, recs[0].End)
