@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -571,6 +572,57 @@ func TestRestoreNeverRecreatesTheVersionDirectory(t *testing.T) {
 	sameTree(t, "bundle restored inside its version directory", pristine, snapshot(t, tg2.Root))
 }
 
+// install#5, staging: the stage directory was made with MkdirAll, so a version directory
+// Desktop deleted between two steps came back with it. A fresh install's rollback then found
+// <root> there and restored a whole claude.app into it; an upgrade left an empty <root>, and
+// PruneBackups never deleted that key's backup. Staging now makes the stage directory alone and
+// fails when the version directory is gone.
+func TestStagingNeverRecreatesTheVersionDirectory(t *testing.T) {
+	for _, tt := range []struct{ op, failsAt string }{{"install", "stage-real"}, {"upgrade", "stage-shim"}} {
+		t.Run(tt.op, func(t *testing.T) {
+			home, _ := sandbox(t)
+			tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+			self := fakeSelf(t, home)
+			if tt.op == "upgrade" {
+				if _, err := Install(tg, self, nil); err != nil {
+					t.Fatal(err)
+				}
+				build.Version = "2.0.0+test"
+			}
+			// Gone just before the first step that writes into it.
+			stepHook = func(s string) error {
+				if s == "entitlements" {
+					if err := os.RemoveAll(tg.Root); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			}
+			var out bytes.Buffer
+			_, err := Install(tg, self, &out)
+			stepHook = nil
+			if err == nil || stepOf(t, err) != tt.failsAt || !errors.Is(err, errVersionGone) {
+				t.Fatalf("Install = %v, want %s to fail because the version directory is gone\n%s", err, tt.failsAt, out.String())
+			}
+			if !strings.Contains(out.String(), "the backup is left for pruning") {
+				t.Errorf("the rollback does not say the backup is left for pruning:\n%s", out.String())
+			}
+			if exists(tg.Root) {
+				var left []string
+				filepath.WalkDir(tg.Root, func(p string, _ fs.DirEntry, _ error) error {
+					rel, _ := filepath.Rel(tg.Root, p)
+					left = append(left, rel)
+					return nil
+				})
+				t.Fatalf("%s exists again: %v\n%s", tg.Root, left, out.String())
+			}
+			if got := PruneBackups(); len(got) != 1 || got[0] != tg.Key {
+				t.Errorf("PruneBackups() = %v, want the orphan %s", got, tg.Key)
+			}
+		})
+	}
+}
+
 // install#6a: an install killed during the backup leaves <key>.partial; once Desktop
 // removes that version, prune deletes it, and doctor says what happens to it.
 func TestPruneRemovesOrphanPartialBackup(t *testing.T) {
@@ -924,4 +976,147 @@ func TestFIFOInPlaceOfTheRecordDoesNotBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameTree(t, "after install over a FIFO record and uninstall", pristine, snapshot(t, tg.Root))
+}
+
+// The hook decides from the record it reads before it takes the lock, and Install upgraded
+// whenever the record's build was not its own. Two sessions of different builds starting
+// together let the one that got the lock second put its older shim back over the newer one,
+// and a hook that saw no shim replaced one installed while it waited. InstallIfUnchanged reads
+// the target again under the lock and leaves it alone when it no longer holds what the hook
+// saw; Install, run by hand, has no such expectation and replaces any other build.
+func TestInstallIfUnchangedLeavesAChangedTargetAlone(t *testing.T) {
+	home, _ := sandbox(t)
+	self := fakeSelf(t, home)
+	for _, tg := range []Target{fakeDesktop(t, home, "9.9.9", "abcdef012345"), fakeSSH(t, home, "2.1.345-0123456789ab")} {
+		t.Run(tg.Kind, func(t *testing.T) {
+			build.Version = "0.1.0+aaaaaaa"
+			if _, err := Install(tg, self, nil); err != nil {
+				t.Fatal(err)
+			}
+			// Sessions of 0.2.0 and 0.3.0 both read 0.1.0, older than either, and go to upgrade.
+			seen, _, _ := tg.Installed()
+			build.Version = "0.3.0+ccccccc"
+			if action, err := InstallIfUnchanged(tg, self, seen.Build, nil); err != nil || action != actionUpgraded {
+				t.Fatalf("the session that got the lock first: %q, %v; want upgraded", action, err)
+			}
+			upgraded := snapshot(t, tg.Root)
+
+			build.Version = "0.2.0+bbbbbbb"
+			var out bytes.Buffer
+			action, err := InstallIfUnchanged(tg, self, seen.Build, &out)
+			if err != nil || action != actionNone {
+				t.Fatalf("the session that waited: %q, %v; want none\n%s", action, err, out.String())
+			}
+			if !strings.Contains(out.String(), "build 0.3.0+ccccccc is installed now, where build 0.1.0+aaaaaaa was") {
+				t.Errorf("output does not say why it left the target alone:\n%s", out.String())
+			}
+			sameTree(t, "after the session that waited", upgraded, snapshot(t, tg.Root))
+
+			// A session that saw nothing installed leaves the shim installed meanwhile alone too.
+			out.Reset()
+			if action, err := InstallIfUnchanged(tg, self, "", &out); err != nil || action != actionNone ||
+				!strings.Contains(out.String(), "where no shim of ours was") {
+				t.Fatalf("a session that saw no shim: %q, %v; want none\n%s", action, err, out.String())
+			}
+			sameTree(t, "after the session that saw no shim", upgraded, snapshot(t, tg.Root))
+			if l := lastLog(t); l.Build != "0.3.0+ccccccc" || l.Action != actionUpgraded {
+				t.Errorf("installs.jsonl ends with %+v; the sessions that left the target alone log nothing", l)
+			}
+
+			// By hand, any other build is replaced, the same version from another commit included.
+			build.Version = "0.3.0+ddddddd"
+			if action, err := Install(tg, self, nil); err != nil || action != actionUpgraded {
+				t.Fatalf("souffleur install of another commit: %q, %v; want upgraded", action, err)
+			}
+			if rec, _, _ := tg.Installed(); rec.Build != build.Version {
+				t.Errorf("record build %q after the install by hand, want %q", rec.Build, build.Version)
+			}
+
+			// What the hook saw is still there: it installs as before.
+			if err := Uninstall(tg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if action, err := InstallIfUnchanged(tg, self, "", nil); err != nil || action != actionInstalled {
+				t.Fatalf("fresh install of a target still clean: %q, %v", action, err)
+			}
+			if err := Uninstall(tg, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Uninstall restored the bundle from the backup and left <root>/claude.staged, which is beside
+// claude.app: an upgrade killed after its preflight left a re-signed shim and a link to
+// claude.real there for good.
+func TestUninstallFromBackupRemovesStagedFiles(t *testing.T) {
+	home, _ := sandbox(t)
+	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+	self := fakeSelf(t, home)
+	pristine := snapshot(t, tg.Root)
+	if _, err := Install(tg, self, nil); err != nil {
+		t.Fatal(err)
+	}
+	build.Version = "2.0.0+test"
+	stepHook = killAfter("preflight")
+	mustPanic(t, func() { Install(tg, self, nil) })
+	stepHook = nil
+	if !exists(tg.stagedPath()) || !exists(tg.realStagedPath()) {
+		t.Fatal("the kill did not leave the staged shim and claude.real")
+	}
+	var out bytes.Buffer
+	if err := Uninstall(tg, &out); err != nil {
+		t.Fatalf("Uninstall: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "removed leftover claude.staged") || !strings.Contains(out.String(), "restored") {
+		t.Errorf("uninstall output:\n%s", out.String())
+	}
+	sameTree(t, "after uninstall", pristine, snapshot(t, tg.Root))
+}
+
+// doctor says souffleur install or uninstall removes a leftover of an interrupted run, but
+// uninstall without a path skipped every clean version directory, so a leftover beside a clean
+// CLI stayed however often it ran. It now takes those directories too.
+func TestUninstallAllRemovesLeftoversBesideACleanCLI(t *testing.T) {
+	home, _ := sandbox(t)
+	d := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+	s := fakeSSH(t, home, "2.1.345-0123456789ab")
+	self := fakeSelf(t, home)
+	pristineD, pristineS := snapshot(t, d.Root), snapshot(t, s.Root)
+	stepHook = killAfter("stage-real")
+	mustPanic(t, func() { Install(d, self, nil) })
+	stepHook = nil
+	write(t, s.realStagedPath(), "half a copy", 0o750) // an SSH install killed while copying F.real
+	for _, x := range []struct {
+		tg   Target
+		left string
+	}{{d, d.stageDir()}, {s, s.realStagedPath()}} {
+		if f := x.tg.inspect(); f.state != stateClean || !exists(x.left) {
+			t.Fatalf("%s: state %d, %s there: %v; want a clean target with a leftover", x.tg.Key, f.state, x.left, exists(x.left))
+		}
+	}
+	var doc bytes.Buffer
+	if code := Doctor(&doc); code == 0 || strings.Count(doc.String(), "(souffleur install or uninstall removes it)") != 2 {
+		t.Fatalf("doctor exit %d, want both leftovers as problems:\n%s", code, doc.String())
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := Main(OpUninstall, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("uninstall exit %d\n%s%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Count(stdout.String(), "removed leftover") != 2 {
+		t.Errorf("uninstall output:\n%s", stdout.String())
+	}
+	sameTree(t, "Desktop target after uninstall", pristineD, snapshot(t, d.Root))
+	sameTree(t, "SSH target after uninstall", pristineS, snapshot(t, s.Root))
+	doc.Reset()
+	if code := Doctor(&doc); code != 0 {
+		t.Errorf("doctor after uninstall exit %d:\n%s", code, doc.String())
+	}
+
+	// With nothing left, uninstall without a path still finds nothing.
+	stdout.Reset()
+	if code := Main(OpUninstall, nil, &stdout, &stderr); code != 0 || stdout.String() != "nothing installed\n" {
+		t.Errorf("second uninstall exit %d:\n%s", code, stdout.String())
+	}
 }

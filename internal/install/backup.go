@@ -302,8 +302,9 @@ func loadManifestAt(dir, key string) (manifest, error) {
 	return m, nil
 }
 
-// errVersionGone means the version directory a restore was to write into no longer exists.
-var errVersionGone = errors.New("the version directory is gone (Desktop removed this version); nothing to restore")
+// errVersionGone means the version directory a restore or a staging step was to write into no
+// longer exists.
+var errVersionGone = errors.New("the version directory is gone (Desktop removed this version)")
 
 // restoreTree makes live byte-identical to the backup b, which the caller has verified:
 // files that differ are cloned back under a temporary name and renamed into place, paths
@@ -314,7 +315,7 @@ var errVersionGone = errors.New("the version directory is gone (Desktop removed 
 // which fails rather than create a vanished parent.
 func restoreTree(ctx context.Context, live string, b *backup) (restored, removed int, err error) {
 	if _, err := os.Stat(filepath.Dir(live)); errors.Is(err, fs.ErrNotExist) {
-		return 0, 0, fmt.Errorf("%s: %w", filepath.Dir(live), errVersionGone)
+		return 0, 0, fmt.Errorf("%s: %w; nothing to restore", filepath.Dir(live), errVersionGone)
 	}
 	if err := os.Mkdir(live, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return 0, 0, err

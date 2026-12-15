@@ -94,7 +94,18 @@ func (t Target) Installed() (rec Record, ok bool, adopted bool) { return t.insta
 // self is the path of this binary. action is "installed", "upgraded" or "none".
 // Every step is written to out; a failure rolls back and returns a *StepError or ErrBusy.
 func Install(t Target, self string, out Writer) (action string, err error) {
-	return install(t, self, out)
+	return install(t, self, nil, out)
+}
+
+// InstallIfUnchanged is Install for a caller that decided from what it read in t before
+// taking the lock, as the hook does. seen is the build it found installed (rec.Build from
+// Installed), "" when Installed did not report ok. Once it holds the lock it reads t again;
+// when t holds another build by then, or one where there was none, or none where there was
+// one, another run changed it in the meantime: nothing is done, the action is "none" and out
+// says why. Without this, a session of an older build that waited for the lock would put its
+// shim back over the newer one just installed.
+func InstallIfUnchanged(t Target, self, seen string, out Writer) (action string, err error) {
+	return install(t, self, &seen, out)
 }
 
 // Uninstall restores t. A failure returns a *StepError or ErrBusy.

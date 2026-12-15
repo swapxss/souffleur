@@ -255,8 +255,11 @@ func upgradeDesktop(r *run, self string, old Record, adopting bool) error {
 	}
 	if !swapped {
 		return r.rolledBack(err, r.undo(step{"staged", func() (string, error) {
-			left, err := removeStagedFiles(t)
-			return left + "the installed shim stays", err
+			left, rmErr := removeStagedFiles(t)
+			if errors.Is(err, errVersionGone) {
+				return left + "nothing to undo; the backup is left for pruning", rmErr
+			}
+			return left + "the installed shim stays", rmErr
 		}}))
 	}
 	// The previous shim is gone once the new one is swapped in, so the known good state left
@@ -284,12 +287,18 @@ func (r *run) originalSteps(rec Record, bs backups) (steps []step, cleanup func(
 	cleanup = func() { removeIfExists(ent) }
 	if b := bs.ok; b != nil {
 		return []step{{"restore", func() (string, error) {
+			// The stage directory is beside claude.app, so restoring the bundle leaves it: an
+			// upgrade stopped after its preflight leaves a signed shim and a link to claude.real there.
+			left, err := removeStagedFiles(t)
+			if err != nil {
+				return "", err
+			}
 			restored, removed, err := restoreTree(r.ctx, t.App, b)
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("restored %d paths from %s and removed %d; the bundle matches the manifest",
-				restored, b.dir, removed), nil
+			return fmt.Sprintf("%srestored %d paths from %s and removed %d; the bundle matches the manifest",
+				left, restored, b.dir, removed), nil
 		}}}, cleanup
 	}
 	if bs.damaged != nil {
@@ -412,10 +421,24 @@ func dropBackupStep(dir string) step {
 	}}
 }
 
+// makeStageDir creates stageDir, and only that: MkdirAll would bring back a version directory
+// Desktop removed meanwhile, and a rollback would then restore a whole claude.app into it.
+// A missing version directory fails with errVersionGone.
+func makeStageDir(t Target) error {
+	err := os.Mkdir(t.stageDir(), 0o755)
+	switch {
+	case err == nil, errors.Is(err, fs.ErrExist):
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%s: %w", t.Root, errVersionGone)
+	}
+	return err
+}
+
 // stageReal is step 4: clone claude into stageDir as claude.real and sign the clone.
 func stageReal(ctx context.Context, t Target, ent string) (string, error) {
 	staged := t.realStagedPath()
-	if err := os.MkdirAll(t.stageDir(), 0o755); err != nil {
+	if err := makeStageDir(t); err != nil {
 		return "", err
 	}
 	if err := removeIfExists(staged); err != nil {
@@ -434,7 +457,7 @@ func stageReal(ctx context.Context, t Target, ent string) (string, error) {
 
 // stageSignedShim is step 5.
 func stageSignedShim(ctx context.Context, t Target, self, ent string) (string, error) {
-	if err := os.MkdirAll(t.stageDir(), 0o755); err != nil {
+	if err := makeStageDir(t); err != nil {
 		return "", err
 	}
 	if err := stageShim(ctx, self, t.stagedPath()); err != nil {
@@ -529,10 +552,26 @@ func moveRealBack(t Target) (moved bool, err error) {
 	return true, err
 }
 
-// removeStagedFiles removes what an interrupted run can leave: the stage directory and *.staged
-// files anywhere in the bundle (or beside an SSH host's CLI), and a staged record. It returns a description
-// for the step's line, empty when there was nothing.
+// removeStagedFiles removes stagedFiles. It returns a description for the step's line, empty
+// when there was nothing.
 func removeStagedFiles(t Target) (string, error) {
+	var names []string
+	for _, p := range stagedFiles(t) {
+		if err := os.RemoveAll(p); err != nil {
+			return "", err
+		}
+		names = append(names, filepath.Base(p))
+	}
+	if len(names) == 0 {
+		return "", nil
+	}
+	return "removed leftover " + strings.Join(names, ", ") + "; ", nil
+}
+
+// stagedFiles lists what an interrupted run can leave: the stage directory and *.staged files
+// anywhere in the bundle (or beside an SSH host's CLI), and a staged record. Install, uninstall
+// and doctor all go by this list.
+func stagedFiles(t Target) []string {
 	var found []string
 	if t.Kind == KindDesktop {
 		filepath.WalkDir(t.App, func(p string, d fs.DirEntry, err error) error {
@@ -554,17 +593,7 @@ func removeStagedFiles(t Target) (string, error) {
 	if _, err := os.Lstat(t.recordPath() + stagedSuffix); err == nil {
 		found = append(found, t.recordPath()+stagedSuffix)
 	}
-	var names []string
-	for _, p := range found {
-		if err := os.RemoveAll(p); err != nil {
-			return "", err
-		}
-		names = append(names, filepath.Base(p))
-	}
-	if len(names) == 0 {
-		return "", nil
-	}
-	return "removed leftover " + strings.Join(names, ", ") + "; ", nil
+	return found
 }
 
 func failedAt(err error) string {

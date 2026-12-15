@@ -80,7 +80,8 @@ func mainCmd(op Op, args []string, stdout, stderr Writer) int {
 }
 
 // chooseTargets turns the command line into targets: the one path given, or everything
-// discovered (for uninstall, everything that holds something of ours).
+// discovered (for uninstall, everything that holds something of ours, leftovers of an
+// interrupted run included).
 func chooseTargets(op Op, name string, args []string, stdout, stderr Writer) ([]Target, int) {
 	if len(args) == 1 {
 		t, err := resolveTarget(args[0])
@@ -93,8 +94,9 @@ func chooseTargets(op Op, name string, args []string, stdout, stderr Writer) ([]
 	var ts []Target
 	for _, t := range discover() {
 		// Uninstall takes every target with anything of ours in it, including a record or a
-		// claude.real that no longer does anything.
-		if op == OpUninstall && t.inspect().state == stateClean {
+		// claude.real that no longer does anything, and staged files beside a clean CLI, which
+		// doctor tells people to run uninstall for.
+		if op == OpUninstall && t.inspect().state == stateClean && len(stagedFiles(t)) == 0 {
 			continue
 		}
 		ts = append(ts, t)

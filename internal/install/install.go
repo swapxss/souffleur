@@ -23,8 +23,20 @@ const (
 	actionFailed      = "failed"
 )
 
-func install(t Target, self string, out Writer) (string, error) {
+// install installs or upgrades. seen, when not nil, is the build the caller found installed
+// in t before it took the lock ("" for none, as Installed reports it): when t holds something
+// else by the time the lock is taken, another run changed it in the meantime, and nothing is
+// done.
+func install(t Target, self string, seen *string, out Writer) (string, error) {
 	return withLock(t, "install", out, func(r *run) (string, string, error) {
+		if seen != nil {
+			if rec, _, _ := t.installed(); rec.Build != *seen {
+				r.printf("  %-12s %s is installed now, where %s was when this run was decided: another run "+
+					"changed it while this one waited for the lock, so it is left alone\n",
+					"check", installedBuild(rec.Build), installedBuild(*seen))
+				return actionNone, rec.Layout, nil
+			}
+		}
 		switch t.Kind {
 		case KindDesktop:
 			return installDesktop(r, self)
@@ -33,6 +45,14 @@ func install(t Target, self string, out Writer) (string, error) {
 		}
 		return "", "", &StepError{Step: "check", Err: fmt.Errorf("unknown target kind %q", t.Kind)}
 	})
+}
+
+// installedBuild words a build as install's expectation check prints it.
+func installedBuild(b string) string {
+	if b == "" {
+		return "no shim of ours"
+	}
+	return "build " + b
 }
 
 func uninstall(t Target, out Writer) error {

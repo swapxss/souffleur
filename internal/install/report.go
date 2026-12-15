@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -375,27 +374,7 @@ func (d *doctorRun) checkSignatures(t Target) {
 }
 
 func (d *doctorRun) checkLeftovers(t Target) {
-	var left []string
-	add := func(p string) {
-		if _, err := os.Lstat(p); err == nil {
-			left = append(left, p)
-		}
-	}
-	if t.Kind == KindDesktop {
-		filepath.WalkDir(t.App, func(p string, e fs.DirEntry, err error) error {
-			if err == nil && !e.IsDir() && strings.HasSuffix(p, stagedSuffix) {
-				left = append(left, p)
-			}
-			return nil
-		})
-		add(t.stageDir())
-	} else {
-		add(t.stagedPath())
-		add(t.realStagedPath())
-		add(t.stagedPath() + realSuffix)
-	}
-	add(t.recordPath() + stagedSuffix)
-	for _, p := range left {
+	for _, p := range stagedFiles(t) {
 		d.problem("leftover from an interrupted run: %s (souffleur install or uninstall removes it)", p)
 	}
 }
