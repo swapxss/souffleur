@@ -1,5 +1,7 @@
 # souffleur
 
+English | [中文](README.zh.md)
+
 Give Claude Code a system prompt you wrote yourself.
 
 The tool replaces the main body of Claude Code's system prompt — the sections that open with
