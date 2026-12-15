@@ -135,7 +135,7 @@ func misbehave() {
 		return install.Target{Kind: install.KindDesktop, Key: "2.1.345-e2e7c90ab5e3", Exe: exe}, true
 	}
 	installedIn = func(install.Target) (install.Record, bool, bool) { return install.Record{}, false, false }
-	installTo = func(t install.Target, self string, out install.Writer) (string, error) {
+	installTo = func(t install.Target, self, seen string, out install.Writer) (string, error) {
 		fmt.Fprintln(out, "install step output")
 		leak("install")
 		panic("install exploded")

@@ -39,6 +39,7 @@ type world struct {
 	state  map[string]fakeInstall    // install state by key
 	known  map[string]install.Target // every target Discover lists
 	calls  []string                  // "install <key>", "uninstall <key>"
+	seen   []string                  // the build each install call was told the hook found installed
 	reads  int                       // how often the process table was asked for
 	prunes int                       // how often install.PruneBackups was called
 	clock  time.Time                 // what the hook's now() returns; zero means the real clock
@@ -132,8 +133,11 @@ func (w *world) installed(t install.Target) (install.Record, bool, bool) {
 	return s.rec, s.ok, s.adopted
 }
 
-func (w *world) install(t install.Target, self string, out install.Writer) (string, error) {
+// install is install.InstallIfUnchanged: seen is the build the hook found installed, and a
+// target that holds something else by now is left alone.
+func (w *world) install(t install.Target, self, seen string, out install.Writer) (string, error) {
 	w.calls = append(w.calls, "install "+t.Key)
+	w.seen = append(w.seen, seen)
 	if self != hookExe {
 		w.t.Errorf("Install got self %q, want %q", self, hookExe)
 	}
@@ -143,6 +147,9 @@ func (w *world) install(t install.Target, self string, out install.Writer) (stri
 	}
 	if w.installAction != "" {
 		return w.installAction, nil
+	}
+	if s := w.state[t.Key]; s.rec.Build != seen {
+		return ActionNone, nil
 	}
 	action := ActionInstalled
 	if s := w.state[t.Key]; s.ok || s.adopted {

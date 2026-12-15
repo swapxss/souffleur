@@ -30,11 +30,14 @@ type healState struct {
 	Key string `json:"key"`
 
 	// Back-off: the step the last install or upgrade failed at, how many times in a row
-	// it failed there, and the size of the CLI file then. A different size means a
-	// different file, which deserves a fresh try.
+	// it failed there, the size of the CLI file then, and the souffleur build that failed.
+	// A different size means a different file, and a different build a shim that may have
+	// been fixed (the usual remedy for a shim failing its own preflight): either deserves a
+	// fresh try.
 	Step     string `json:"step,omitempty"`
 	Failures int    `json:"failures,omitempty"`
 	Size     int64  `json:"size,omitempty"`
+	Build    string `json:"build,omitempty"`
 	FailedAt string `json:"failedAt,omitempty"`
 
 	// Give-up rule: when the last fresh installs happened (RFC 3339, oldest first, at most
@@ -94,12 +97,12 @@ func clearHeal(key string) {
 	}
 }
 
-// failed records one more failure at step against a CLI file of the given size.
-func (h *healState) failed(step string, size int64, now time.Time) {
-	if h.Failures > 0 && h.Step == step && h.Size == size {
+// failed records one more failure at step, by build b, against a CLI file of the given size.
+func (h *healState) failed(step string, size int64, b string, now time.Time) {
+	if h.Failures > 0 && h.Step == step && h.Size == size && h.Build == b {
 		h.Failures++
 	} else {
-		h.Step, h.Size, h.Failures = step, size, 1
+		h.Step, h.Size, h.Build, h.Failures = step, size, b, 1
 	}
 	h.FailedAt = now.UTC().Format(time.RFC3339)
 }
@@ -107,14 +110,17 @@ func (h *healState) failed(step string, size int64, now time.Time) {
 // succeeded resets the failure count; it reports whether there was one to reset.
 func (h *healState) succeeded() bool {
 	had := h.Failures > 0 || h.Step != ""
-	h.Step, h.Failures, h.Size, h.FailedAt = "", 0, 0, ""
+	h.Step, h.Failures, h.Size, h.Build, h.FailedAt = "", 0, 0, "", ""
 	return had
 }
 
-// backedOff reports the step that has failed backOffAfter times in a row against a CLI
-// file of this size, or "" when the hook may try again.
-func (h healState) backedOff(size int64) string {
-	if h.Failures >= backOffAfter && h.Size == size {
+// backedOff reports the step that has failed backOffAfter times in a row, by build b,
+// against a CLI file of this size, or "" when the hook may try again. A heal file written
+// before the build was recorded has none, and counts as another build: whatever wrote it
+// predates this field, so it cannot be the build reading it now, and the newer build gets
+// its own tries.
+func (h healState) backedOff(size int64, b string) string {
+	if h.Failures >= backOffAfter && h.Size == size && h.Build == b {
 		return h.Step
 	}
 	return ""

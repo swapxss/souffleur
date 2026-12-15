@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swapxss/souffleur/internal/build"
 	"github.com/swapxss/souffleur/internal/config"
 	"github.com/swapxss/souffleur/internal/install"
 	"github.com/swapxss/souffleur/internal/marker"
@@ -270,9 +271,9 @@ func TestDeadlineAndProvisionalReport(t *testing.T) {
 	t.Run("install", func(t *testing.T) {
 		w, _ := desktopWorld(t)
 		inner := installTo
-		installTo = func(tg install.Target, self string, out install.Writer) (string, error) {
+		installTo = func(tg install.Target, self, seen string, out install.Writer) (string, error) {
 			check(t, w, "install")
-			return inner(tg, self, out)
+			return inner(tg, self, seen, out)
 		}
 		if r := w.runHook(); r.Action != ActionInstalled {
 			t.Fatalf("final action %q", r.Action)
@@ -284,9 +285,9 @@ func TestDeadlineAndProvisionalReport(t *testing.T) {
 		w.desktopCLI()
 		w.setMarker(400, oldBuild)
 		inner := installTo
-		installTo = func(tg install.Target, self string, out install.Writer) (string, error) {
+		installTo = func(tg install.Target, self, seen string, out install.Writer) (string, error) {
 			check(t, w, "upgrade")
-			return inner(tg, self, out)
+			return inner(tg, self, seen, out)
 		}
 		if r := w.runHook(); r.Action != ActionUpgraded {
 			t.Fatalf("final action %q", r.Action)
@@ -565,6 +566,150 @@ func TestRelativeConfigDirStaysOutOfTheProject(t *testing.T) {
 			}
 			if entries, _ := os.ReadDir(project); len(entries) != 0 {
 				t.Errorf("the hook wrote into the project: %v", entries)
+			}
+		})
+	}
+}
+
+// Back-off compared only the CLI file, so three failures by one build stopped every build that
+// came after it: a plugin update with a fixed shim, the usual remedy for a shim that fails its
+// own preflight, never got a try. The heal state now records the build that failed, and another
+// build counts afresh.
+func TestBackOffEndsWithANewBuild(t *testing.T) {
+	preflight := &install.StepError{Step: "preflight", Err: errors.New("the staged shim crashed")}
+	const fixed = "0.3.0+fixed00"
+	backedOffTwice := []string{ActionFailed, ActionFailed, ActionFailed, ActionGaveUp,
+		ActionFailed, ActionFailed, ActionFailed, ActionGaveUp}
+	for _, tt := range []struct {
+		name  string
+		setup func(w *world, key string)
+		want  string
+	}{
+		{"fresh install", func(w *world, key string) { w.cliFile("original CLI") }, ActionInstalled},
+		{"upgrade", func(w *world, key string) {
+			w.cliFile("old shim")
+			w.recorded(key, oldBuild)
+			w.desktopCLI()
+			w.setMarker(400, oldBuild)
+		}, ActionUpgraded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, key := desktopWorld(t)
+			tt.setup(w, key)
+			w.installErr = preflight
+			var actions []string
+			for range backOffAfter + 1 {
+				actions = append(actions, w.runHook().Action)
+			}
+			// A plugin update brings another build, which gets tries of its own and backs off
+			// on its own failures.
+			build.Version = fixed
+			for range backOffAfter + 1 {
+				actions = append(actions, w.runHook().Action)
+			}
+			if fmt.Sprint(actions) != fmt.Sprint(backedOffTwice) || len(w.calls) != 2*backOffAfter {
+				t.Fatalf("actions %q with %d install calls; want %q with %d", actions, len(w.calls), backedOffTwice, 2*backOffAfter)
+			}
+			w.installErr = nil
+			build.Version = "0.3.1+fixed01"
+			if r := w.runHook(); r.Action != tt.want {
+				t.Fatalf("the next build: action %q (error %q), want %s", r.Action, r.Error, tt.want)
+			}
+		})
+	}
+
+	// A heal file from before the build was recorded was written by an older build than any
+	// that reads it, so it does not stop this one.
+	t.Run("heal file without a build", func(t *testing.T) {
+		w, key := desktopWorld(t)
+		exe := w.cliFile("original CLI")
+		old := fmt.Sprintf(`{"v":1,"key":%q,"step":"preflight","failures":%d,"size":%d,"failedAt":"2026-12-13T10:00:00Z","at":"2026-12-13T10:00:00Z"}`,
+			key, backOffAfter, fileSize(exe))
+		os.MkdirAll(filepath.Join(w.dir, "state", "heal"), 0o755)
+		if err := os.WriteFile(healPath(key), []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := w.runHook(); r.Action != ActionInstalled || len(w.calls) != 1 {
+			t.Fatalf("action %q (error %q) with %d install calls; want installed", r.Action, r.Error, len(w.calls))
+		}
+	})
+}
+
+// The hook reads the version directory before it takes the lock, so it tells install what it
+// saw there, and install, holding the lock, leaves a directory another session changed in the
+// meantime alone. The session that waited then reports none and leaves the heal state, which
+// it read before the other session's run wrote its own, as that run left it.
+func TestInstallIsToldWhatTheHookSaw(t *testing.T) {
+	const newer = "0.3.0+ccccccc"
+	tests := []struct {
+		name     string
+		setup    func(w *world, key string)
+		meantime func(w *world, key string) // what another session does while this one waits for the lock
+		want     string
+		wantSeen string
+	}{
+		{
+			name:  "fresh install",
+			setup: func(w *world, key string) {},
+			want:  ActionInstalled,
+		},
+		{
+			name:  "adopting an earlier tool's install",
+			setup: func(w *world, key string) { w.state[key] = fakeInstall{adopted: true} },
+			want:  ActionUpgraded,
+		},
+		{
+			name: "upgrade",
+			setup: func(w *world, key string) {
+				w.recorded(key, oldBuild)
+				w.desktopCLI()
+				w.setMarker(400, oldBuild)
+			},
+			want: ActionUpgraded, wantSeen: oldBuild,
+		},
+		{
+			name: "upgrade, while a newer build is installed by another session",
+			setup: func(w *world, key string) {
+				w.recorded(key, oldBuild)
+				w.desktopCLI()
+				w.setMarker(400, oldBuild)
+			},
+			meantime: func(w *world, key string) { w.recorded(key, newer) },
+			want:     ActionNone, wantSeen: oldBuild,
+		},
+		{
+			name:     "fresh install, while another session installs",
+			setup:    func(w *world, key string) {},
+			meantime: func(w *world, key string) { w.recorded(key, newer) },
+			want:     ActionNone,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, key := desktopWorld(t)
+			w.cliFile("CLI")
+			tt.setup(w, key)
+			heal := fmt.Sprintf(`{"v":1,"key":%q,"step":"seal","failures":1,"size":1,"build":%q,"at":"2026-12-13T10:00:00Z"}`, key, testBuild)
+			os.MkdirAll(filepath.Join(w.dir, "state", "heal"), 0o755)
+			os.WriteFile(healPath(key), []byte(heal), 0o644)
+			if tt.meantime != nil {
+				inner := installTo
+				installTo = func(tg install.Target, self, seen string, out install.Writer) (string, error) {
+					tt.meantime(w, key)
+					return inner(tg, self, seen, out)
+				}
+			}
+			r := w.runHook()
+			if r.Action != tt.want || r.Error != "" || fmt.Sprint(w.seen) != fmt.Sprint([]string{tt.wantSeen}) {
+				t.Fatalf("action %q error %q seen %q; want %s, no error, seen [%s]", r.Action, r.Error, w.seen, tt.want, tt.wantSeen)
+			}
+			if tt.meantime != nil {
+				if got := w.state[key].rec.Build; got != newer {
+					t.Errorf("record build %q, want the other session's %s", got, newer)
+				}
+				if b, _ := os.ReadFile(healPath(key)); string(b) != heal {
+					t.Errorf("the heal state changed:\n%s", b)
+				}
 			}
 		})
 	}

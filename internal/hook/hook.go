@@ -59,7 +59,7 @@ var (
 	now           = time.Now // the clock of the give-up and back-off rules
 	targetFor     = install.TargetForCLI
 	installedIn   = install.Target.Installed
-	installTo     = install.Install
+	installTo     = install.InstallIfUnchanged
 	uninstallFrom = install.Uninstall
 	discover      = install.Discover
 	pruneBackups  = install.PruneBackups
@@ -260,7 +260,7 @@ func upgrade(r *Report, t install.Target, rec install.Record) {
 	default:
 		h, size := loadHeal(t.Key), fileSize(t.Exe)
 		if !r.backedOff(t, h, size) {
-			r.attempt(t, "upgrade", &h, size)
+			r.attempt(t, "upgrade", rec.Build, &h, size)
 		}
 	}
 }
@@ -281,7 +281,7 @@ func freshInstall(r *Report, t install.Target, adopted bool) {
 			t.Key, int(giveUpWindow/(24*time.Hour)), first.UTC().Format(time.RFC3339), tryAgain(t.Key))
 		return
 	}
-	if r.attempt(t, "install", &h, size) != ActionInstalled {
+	if r.attempt(t, "install", "", &h, size) != ActionInstalled {
 		return
 	}
 	h.installed(at)
@@ -290,10 +290,11 @@ func freshInstall(r *Report, t install.Target, adopted bool) {
 	}
 }
 
-// backedOff is step 9: three failures in a row at one step against the same CLI file
-// stop the hook from trying again until the file changes or the state is cleared.
+// backedOff is step 9: three failures in a row at one step against the same CLI file, by
+// this build, stop the hook from trying again until the file or the build changes or the
+// state is cleared.
 func (r *Report) backedOff(t install.Target, h healState, size int64) bool {
-	step := h.backedOff(size)
+	step := h.backedOff(size, build.Version)
 	if step == "" {
 		return false
 	}
@@ -304,9 +305,10 @@ func (r *Report) backedOff(t install.Target, h healState, size int64) bool {
 }
 
 // attempt installs or upgrades t and records the outcome in the report and in the
-// back-off state. op is "install" or "upgrade". Install's step-by-step output goes into
-// the report on failure and nowhere else.
-func (r *Report) attempt(t install.Target, op string, h *healState, size int64) string {
+// back-off state. op is "install" or "upgrade"; seen is the build decideDesktop found
+// installed, "" for none, and install does nothing when t holds something else once it has
+// the lock. Install's step-by-step output goes into the report on failure and nowhere else.
+func (r *Report) attempt(t install.Target, op, seen string, h *healState, size int64) string {
 	r.stage = "self"
 	self, err := selfExe()
 	if err != nil {
@@ -316,20 +318,23 @@ func (r *Report) attempt(t install.Target, op string, h *healState, size int64) 
 	r.provisional(op)
 	r.stage = op
 	var out tailBuffer
-	action, err := installTo(t, self, &out)
+	action, err := installTo(t, self, seen, &out)
 	if err != nil {
 		r.fail(err, out.Bytes())
 		// A busy lock says nothing about this directory; only real failures count.
 		if r.Action == ActionFailed {
-			h.failed(r.Step, size, now())
+			h.failed(r.Step, size, build.Version, now())
 			if err := saveHeal(t.Key, *h); err != nil {
 				r.note("could not record the failure for the back-off rule: " + err.Error())
 			}
 		}
 		return ""
 	}
-	if action == "" {
-		action = ActionNone
+	if action == "" || action == ActionNone {
+		// Another session installed or upgraded t while this one waited for the lock. Its own
+		// run keeps the heal state; h was read before that and would overwrite it.
+		r.Action = ActionNone
+		return ActionNone
 	}
 	r.Action = action
 	if h.succeeded() && action != ActionInstalled {
