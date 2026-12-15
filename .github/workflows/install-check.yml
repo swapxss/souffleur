@@ -38,13 +38,19 @@ jobs:
       - name: what landed in the cache
         run: |
           set -eu
-          root=$(find "$HOME/.claude/plugins" -maxdepth 4 -type d -name 'souffleur*' | head -1)
+          # The marketplace clone under plugins/marketplaces/ is the repository, not the plugin;
+          # the installed copy is the one that has dist/BUILD.
+          build=$(find "$HOME/.claude/plugins" -path '*/dist/BUILD' -not -path '*/marketplaces/*' | head -1)
+          test -n "$build"
+          root=${build%/dist/BUILD}
           echo "plugin dir: $root"
           find "$root" -maxdepth 2 -printf '%M %s %P\n' | sort -k3
-          # The hook runs `sh "$CLAUDE_PLUGIN_ROOT/launch.sh"`, so it has to be executable.
+          # The hook runs `sh "$CLAUDE_PLUGIN_ROOT/launch.sh"`, so it has to be executable, and
+          # the archive's modes are what Claude Code applies when it extracts.
           test -x "$root/launch.sh"
-          test -f "$root/dist/BUILD"
+          test -x "$root/dist/souffleur-linux-amd64"
           test -f "$root/hooks/hooks.json"
-          echo "BUILD: $(cat "$root/dist/BUILD")"
-          # The mod is loaded by the CLI, not by us: a syntax error here shows up as a hook error.
+          test -f "$root/.claude-plugin/plugin.json"
+          echo "BUILD: $(cat "$build")"
+          # A syntax error in the hook script shows up as a hook error, not at install time.
           sh -n "$root/launch.sh"
