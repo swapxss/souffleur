@@ -116,34 +116,42 @@ export const layoutOf = (ids: readonly string[]): Layout => (ids.includes('lean_
 
 // ---- Which sessions -----------------------------------------------------------------------
 
-export type Kind = 'swap' | 'teammate' | 'headless' | 'no-report'
+export type Kind = 'swap' | 'teammate' | 'headless'
 
-// reportSurface is the surface this session's hook report gives ('desktop', 'ssh', 'other'),
-// or '' when there is no readable report; it is only consulted for the Desktop fallback.
-export const sessionKind = (e: Pick<PromptComposeInput, 'surfaces' | 'traits'>, entrypoint: string, reportSurface = ''): Kind => {
+// claudecode is whether CLAUDECODE is set (not empty) in this CLI's own environment.
+// reportSurface is the surface this session's hook report gives ('desktop', 'ssh', 'other'), or
+// '' when there is no readable report. Both are only consulted for a Desktop session that
+// composes without surfaces.
+export const sessionKind = (e: Pick<PromptComposeInput, 'surfaces' | 'traits'>, entrypoint: string, claudecode: boolean, reportSurface = ''): Kind => {
   // An in-process teammate's job comes from the prompt its lead spawned it with.
   if (e.traits.includes('teammate')) return 'teammate'
-  // Terminal, background sessions, VS Code, and Desktop from 2.1.345 on report where they draw.
+  // Terminal, background sessions, VS Code and, most of the time, Desktop report where they draw.
   if (e.surfaces.length > 0) return 'swap'
-  // Older Desktop builds compose with empty surfaces and, like VS Code, `-p` and the SDK, carry
-  // the `print` trait (the CLI's stdout is a pipe), so neither surfaces nor traits tell them
-  // from a `claude -p` started in a Desktop session's Bash tool, which inherits the entrypoint.
-  // The hook tells them apart by the CLI's executable path.
+  // surfaces lists the clients attached when this render ran, whatever the CLI version: of 21
+  // Desktop sessions on Desktop 19.9903.1 with CLI 2.1.345, 14 composed with ["desktop"] and 7
+  // with [] (a session claimed from a prewarmed spare, a session started by another session).
+  // Without surfaces a Desktop session carries the `print` trait like `-p` and the SDK (the
+  // CLI's stdout is a pipe), and a `claude -p` started in a Desktop session's Bash tool inherits
+  // the claude-desktop entrypoint, so neither tells the two apart.
   if (entrypoint !== 'claude-desktop') return 'headless'
-  if (reportSurface === 'desktop' || reportSurface === 'ssh') return 'swap'
-  return reportSurface === 'other' ? 'headless' : 'no-report'
+  // Claude Code sets CLAUDECODE in the environment of the commands a session runs, its Bash
+  // tool among them; the Desktop app starts its CLI without it.
+  if (claudecode) return 'headless'
+  // The hook's report is the second signal: it tells the Desktop app's CLI from any other by
+  // the executable's path. Without a report the session is taken for the Desktop app's.
+  return reportSurface === 'other' ? 'headless' : 'swap'
 }
 
-export type Why = 'ok' | 'off' | 'no-config-dir' | 'teammate' | 'headless' | 'no-report' | 'no-prompt' | 'blank-prompt' | 'unreadable-prompt'
+export type Why = 'ok' | 'off' | 'no-config-dir' | 'teammate' | 'headless' | 'no-prompt' | 'blank-prompt' | 'unreadable-prompt'
 
 type Decision = { why: Why; body?: string; drop?: string[]; error?: string }
 
-async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: string, id: string): Promise<Decision> {
+async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: string, claudecode: boolean, id: string): Promise<Decision> {
   if (dir === '') return { why: 'no-config-dir' }
   if (await exists($, `${dir}/off`)) return { why: 'off' }
   // The report is read only where sessionKind looks at it.
-  const surface = e.surfaces.length === 0 && entrypoint === 'claude-desktop' ? await reportSurface($, dir, id) : ''
-  const kind = sessionKind(e, entrypoint, surface)
+  const surface = e.surfaces.length === 0 && entrypoint === 'claude-desktop' && !claudecode ? await reportSurface($, dir, id) : ''
+  const kind = sessionKind(e, entrypoint, claudecode, surface)
   if (kind !== 'swap') return { why: kind }
   const prompt = await readFile($, `${dir}/prompt.md`)
   if (prompt.state === 'missing') return { why: 'no-prompt' }
@@ -155,10 +163,13 @@ async function decide($: Api, dir: string, e: PromptComposeInput, entrypoint: st
 
 // websearch.md in front of a search query: WebSearch hands its query to a small model that does the
 // searching, and the query is the only part of that model's prompt a mod can reach. The text goes
-// in as it stands, whitespace around it trimmed; a query that carries it already is left alone.
+// in as it stands, whitespace around it trimmed, followed by a blank line. A query that already
+// starts that way (one this put together on an earlier pass) is left alone, and so is a blank
+// query: it goes on as it came.
 export const withSearchText = (text: string, query: string): string => {
   const head = text.trim()
-  return head === '' || query.includes(head) ? query : `${head}\n\n${query}`
+  if (head === '' || query.trim() === '' || query.startsWith(`${head}\n\n`)) return query
+  return `${head}\n\n${query}`
 }
 
 async function searchText($: Api): Promise<string> {
@@ -246,6 +257,15 @@ async function entrypointOf($: Api): Promise<string> {
     return (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) ?? ''
   } catch {
     return ''
+  }
+}
+
+// Whether CLAUDECODE is set, and not empty, in this CLI's environment (see sessionKind).
+async function claudecodeOf($: Api): Promise<boolean> {
+  try {
+    return ((await $.env.get('CLAUDECODE')) ?? '') !== ''
+  } catch {
+    return false
   }
 }
 
@@ -551,6 +571,9 @@ export type StatusFacts = {
   consent: boolean
   uninstall: boolean
   session: string
+  // CLAUDECODE is set in this CLI's environment. It belongs to the process, so compose saw the
+  // same value when it decided.
+  claudecode: boolean
   // A request went out from this process and prompt.compose never ran (see composedHere).
   skipped: boolean
   // This process composed for this session id: '' when it wrote the record, else why it could
@@ -590,6 +613,7 @@ async function gatherStatus($: Api, dir: string): Promise<StatusFacts> {
     consent: await exists($, `${dir}/consent`),
     uninstall: await exists($, `${dir}/uninstall`),
     session,
+    claudecode: await claudecodeOf($),
     skipped: !composedHere && (await turnCount($)) > turnsAtStart,
     recordWrite: recordWrites.get(session),
     compose: session === '' ? none : await readJson($, `${dir}/state/compose/${session}.json`),
@@ -617,17 +641,33 @@ const fileLine = (name: string, file: FileRead, ok: (chars: number) => string, m
   return file.text.trim() === '' ? `${name}: only whitespace, ${blank}` : `${name}: ${ok(file.text.length)}`
 }
 
-const WHY: Record<Why, string> = {
+// 'no-report' is no longer written: earlier builds recorded it for a Desktop session that composed
+// without surfaces and had no hook report, and passed it through. Their records can still be there.
+const WHY: Record<Why | 'no-report', string> = {
   ok: 'swapped in',
   off: 'not swapped: souffleur is off',
   'no-config-dir': 'not swapped: SOUFFLEUR_DIR is not an absolute path and HOME is not set',
   teammate: 'not swapped: a teammate keeps the prompt its lead spawned it with',
   headless: 'not swapped: -p runs and Agent SDK sessions bring their own system prompt',
   'no-report':
-    "not swapped: this Desktop build composes without surfaces, and this session's hook report, which tells the Desktop app's CLI from a claude -p started inside a Desktop session, is not there to say which this is",
+    'not swapped, by an earlier souffleur build that passed a Desktop session without surfaces through when its hook report was missing; this build no longer waits for the report there, and the next request writes a new record',
   'no-prompt': 'not swapped: prompt.md is missing',
   'blank-prompt': 'not swapped: prompt.md holds only whitespace',
   'unreadable-prompt': 'not swapped: prompt.md could not be read',
+}
+
+// Why compose passed a session through as headless. For the claude-desktop entrypoint it looked at
+// CLAUDECODE first and the hook report second (sessionKind).
+const headlessDetail = (f: StatusFacts, entrypoint: string): string => {
+  if (entrypoint !== 'claude-desktop') return ` (entrypoint ${entrypoint || 'unset'})`
+  if (f.claudecode) {
+    return " (entrypoint claude-desktop, but CLAUDECODE is set in this CLI's environment, as Claude Code sets it for the commands a session runs: a claude started inside another session, such as a claude -p from a Desktop session's Bash tool)"
+  }
+  if (f.report.state === 'ok' && str(f.report.value.surface) === 'other') {
+    return " (entrypoint claude-desktop, but this session's hook report says its CLI is not the Desktop app's: a claude that inherited the entrypoint)"
+  }
+  // A record another process wrote for this session id (a resumed session), or a report gone since.
+  return " (entrypoint claude-desktop, but CLAUDECODE was set or this session's hook report said its CLI is not the Desktop app's: a claude started inside another session)"
 }
 
 const composeLines = (f: StatusFacts): string[] => {
@@ -643,15 +683,9 @@ const composeLines = (f: StatusFacts): string[] => {
     ]
   }
   const r = c.value
-  const why = str(r.why) as Why
+  const why = str(r.why) as Why | 'no-report'
   const layout = str(r.layout)
-  const entrypoint = str(r.entrypoint)
-  const detail =
-    why === 'headless' && entrypoint === 'claude-desktop'
-      ? " (entrypoint claude-desktop, but this session's hook report says its CLI is not the Desktop app's: a claude -p started inside a Desktop session)"
-      : why === 'headless'
-        ? ` (entrypoint ${entrypoint || 'unset'})`
-        : ''
+  const detail = why === 'headless' ? headlessDetail(f, str(r.entrypoint)) : ''
   const head = `Prompt: ${WHY[why] ?? `not swapped (${why || 'no reason recorded'})`}${detail}`
   const lines = [`${head}; layout ${layout || 'unknown'}, model ${str(r.model) || 'unknown'}`]
   const extra = strings(r.dropped).filter(id => !BODY_IDS.has(baseOf(id)))
@@ -808,7 +842,10 @@ export const formatStatus = (f: StatusFacts): string => {
     lines.push(`drop-sections: ${ids.length === 0 ? 'no ids' : ids.join(', ')}`)
   }
   if (f.search.state !== 'missing') {
-    lines.push(fileLine('websearch.md', f.search, n => `${n} characters, put before each WebSearch query`, '', 'so WebSearch queries are left as they are'))
+    const used = f.off
+      ? (n: number) => `${n} characters; WebSearch queries are left as they are until /souffleur on`
+      : (n: number) => `${n} characters, put before each WebSearch query`
+    lines.push(fileLine('websearch.md', f.search, used, '', 'so WebSearch queries are left as they are'))
   }
   lines.push(desktopLine(f), '')
   if (f.session === '') {
@@ -854,7 +891,7 @@ export const register: Register = on => {
     const dir = await configDir($)
     const entrypoint = await entrypointOf($)
     const id = await sessionId($)
-    const decision = await decide($, dir, e, entrypoint, id)
+    const decision = await decide($, dir, e, entrypoint, await claudecodeOf($), id)
     const ids = engine.sections.map(s => s.id)
     const layout = layoutOf(ids)
     const swap = decision.body === undefined ? undefined : swapBody(engine.sections, decision.body, decision.drop)

@@ -175,18 +175,35 @@ const SWAPPED = ['other:shared-note', 'souffleur:body', 'pronouns', 'memory', 'e
 const UNTOUCHED = ids(LEAN)
 
 // What real sessions carry: Desktop and VS Code run the CLI with a piped stdout, so they are
-// non-interactive and carry `print` just as -p and the SDK do (finding mod#0).
-const ROWS: { name: string; entrypoint: string; surfaces: string[]; traits: string[]; report?: string; swap: boolean; why?: string }[] = [
+// non-interactive and carry `print` just as -p and the SDK do (finding mod#0). surfaces lists the
+// clients attached at that render, whatever the version: Desktop CLI 2.1.345 composed with
+// ["desktop"] in some sessions and [] in others (a session claimed from a prewarmed spare, one
+// started by another session). claudecode is the CLAUDECODE the CLI's own environment holds:
+// Claude Code sets it for the commands a session runs, and the Desktop app does not.
+type Row = { name: string; entrypoint: string; surfaces: string[]; traits: string[]; claudecode?: string; report?: string; swap: boolean; why?: string }
+const ROWS: Row[] = [
   { name: 'terminal', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean'], swap: true },
   // A background session runs the REPL without a terminal in front of it and still reports one.
   { name: 'background session', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean', 'skills'], swap: true },
+  // An interactive claude started from another session's Bash tool is still a terminal session.
+  { name: 'terminal started inside another session (CLAUDECODE set)', entrypoint: 'cli', surfaces: ['terminal'], traits: ['lean'], claudecode: '1', swap: true },
   { name: 'VS Code', entrypoint: 'claude-vscode', surfaces: ['vscode'], traits: ['lean', 'print'], swap: true },
-  { name: 'Desktop 2.1.345 and later', entrypoint: 'claude-desktop', surfaces: ['desktop'], traits: ['lean', 'print'], swap: true },
-  { name: 'older Desktop, empty surfaces, report says desktop', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print', 'skills'], report: 'desktop', swap: true },
-  { name: 'older Desktop over SSH, report says ssh', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'ssh', swap: true },
-  { name: 'claude -p from a Desktop Bash tool, report says other', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'other', swap: false, why: 'headless' },
-  { name: 'older Desktop without a report', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], swap: false, why: 'no-report' },
-  { name: 'older Desktop whose hook failed before it classified', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: '', swap: false, why: 'no-report' },
+  { name: 'Desktop with surfaces ["desktop"]', entrypoint: 'claude-desktop', surfaces: ['desktop'], traits: ['lean', 'print'], swap: true },
+  // CLAUDECODE only matters where the engine gives no surfaces.
+  { name: 'Desktop with surfaces ["desktop"] and CLAUDECODE set', entrypoint: 'claude-desktop', surfaces: ['desktop'], traits: ['lean', 'print'], claudecode: '1', report: 'other', swap: true },
+  // A Desktop session without surfaces and without CLAUDECODE: swapped unless its report says other.
+  { name: 'Desktop without surfaces, report says desktop', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print', 'skills'], report: 'desktop', swap: true },
+  { name: 'Desktop over SSH without surfaces, report says ssh', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'ssh', swap: true },
+  { name: 'Desktop without surfaces, no report (hooks off, SSH host, launch.sh gave up, report not written yet)', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], swap: true },
+  { name: 'Desktop without surfaces whose hook failed before it classified', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: '', swap: true },
+  { name: 'Desktop without surfaces, CLAUDECODE empty, no report', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], claudecode: '', swap: true },
+  { name: 'claude-desktop entrypoint without CLAUDECODE, report says other', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], report: 'other', swap: false, why: 'headless' },
+  // CLAUDECODE set: a claude started inside another session, such as a claude -p from a Desktop
+  // session's Bash tool, which inherits the entrypoint. Whatever its report says.
+  { name: 'claude -p from a Desktop Bash tool (CLAUDECODE set), report says other', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], claudecode: '1', report: 'other', swap: false, why: 'headless' },
+  { name: 'claude -p from a Desktop Bash tool (CLAUDECODE set), no report', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], claudecode: '1', swap: false, why: 'headless' },
+  { name: 'claude-desktop entrypoint with CLAUDECODE set, report says desktop', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], claudecode: '1', report: 'desktop', swap: false, why: 'headless' },
+  { name: 'claude-desktop entrypoint with CLAUDECODE set, report says ssh', entrypoint: 'claude-desktop', surfaces: [], traits: ['lean', 'print'], claudecode: '1', report: 'ssh', swap: false, why: 'headless' },
   { name: 'claude -p', entrypoint: 'sdk-cli', surfaces: [], traits: ['lean', 'print'], swap: false, why: 'headless' },
   // A report never makes -p swap: the fallback is for the Desktop entrypoint alone.
   { name: 'claude -p with a desktop report', entrypoint: 'sdk-cli', surfaces: [], traits: ['lean', 'print'], report: 'desktop', swap: false, why: 'headless' },
@@ -200,7 +217,7 @@ const ROWS: { name: string; entrypoint: string; surfaces: string[]; traits: stri
 for (const row of ROWS) {
   test(`session rule: ${row.name} ${row.swap ? 'swaps' : 'passes through'}`, async ($, on) => {
     const { files } = host(on, {
-      env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: row.entrypoint },
+      env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: row.entrypoint, ...(row.claudecode === undefined ? {} : { CLAUDECODE: row.claudecode }) },
       files: { [`${DIR}/prompt.md`]: BODY, ...(row.report === undefined ? {} : reportFile({ surface: row.report })) },
     })
     const { sections } = await $.prompt.compose(facts(row.surfaces, row.traits))
@@ -219,20 +236,37 @@ test('in-process teammate: passes through and leaves the record alone', async ($
   expect(record(files)).toBeUndefined()
 })
 
-test('sessionKind: the Desktop fallback needs the entrypoint and a desktop or ssh report', () => {
-  expect(sessionKind({ surfaces: [], traits: [] }, '')).toBe('headless')
-  expect(sessionKind({ surfaces: [], traits: ['teammate'] }, 'claude-desktop', 'desktop')).toBe('teammate')
-  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop', 'desktop')).toBe('swap')
-  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop', 'other')).toBe('headless')
-  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-desktop')).toBe('no-report')
-  expect(sessionKind({ surfaces: [], traits: ['print'] }, 'claude-vscode', 'desktop')).toBe('headless')
+test('sessionKind: without surfaces, the claude-desktop entrypoint swaps unless CLAUDECODE is set or the report says other', () => {
+  const none: Parameters<typeof sessionKind>[0] = { surfaces: [], traits: ['print'] }
+  expect(sessionKind({ surfaces: [], traits: [] }, '', false)).toBe('headless')
+  expect(sessionKind({ surfaces: [], traits: ['teammate'] }, 'claude-desktop', false, 'desktop')).toBe('teammate')
+  expect(sessionKind({ surfaces: ['desktop'], traits: ['print'] }, 'claude-desktop', true, 'other')).toBe('swap')
+  expect(sessionKind(none, 'claude-vscode', false, 'desktop')).toBe('headless')
+  for (const report of ['desktop', 'ssh', 'other', '']) {
+    expect([report, sessionKind(none, 'claude-desktop', true, report)]).toEqual([report, 'headless'])
+    expect([report, sessionKind(none, 'claude-desktop', false, report)]).toEqual([report, report === 'other' ? 'headless' : 'swap'])
+  }
+  expect(sessionKind(none, 'claude-desktop', false)).toBe('swap')
 })
 
-test('Desktop fallback: once a report said desktop, a pruned report does not turn the swap off', async ($, on) => {
+test('CLAUDECODE set: the hook report is not read', async ($, on) => {
+  const { reads, files } = host(on, {
+    env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDECODE: '1' },
+    files: { [`${DIR}/prompt.md`]: BODY, ...reportFile({ surface: 'desktop' }) },
+  })
+  const { sections } = await $.prompt.compose(facts([], ['lean', 'print']))
+  expect(ids(sections)).toEqual(UNTOUCHED)
+  expect(record(files).why).toBe('headless')
+  expect(reads.filter(r => r.path.includes('/state/sessions/'))).toEqual([])
+})
+
+// The report's answer belongs to the process (its executable never changes), so it holds for later
+// session ids in the same process, including after that report is pruned.
+test('Desktop fallback: once a report said other, a pruned report does not turn the swap on', async ($, on) => {
   let session = 'sess-1'
   const { files } = host(on, {
     env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' },
-    files: { [`${DIR}/prompt.md`]: BODY, ...reportFile({ surface: 'desktop' }) },
+    files: { [`${DIR}/prompt.md`]: BODY, ...reportFile({ surface: 'other' }) },
     session: () => session,
   })
   await $.prompt.compose(facts([], ['lean', 'print']))
@@ -240,7 +274,18 @@ test('Desktop fallback: once a report said desktop, a pruned report does not tur
   // The same process after /clear: a new id whose report is not there yet.
   session = 'sess-2'
   const { sections } = await $.prompt.compose(facts([], ['lean', 'print']))
-  expect(ids(sections)).toEqual(SWAPPED)
+  expect(ids(sections)).toEqual(UNTOUCHED)
+  expect(record(files, 'sess-2').why).toBe('headless')
+})
+
+test('Desktop without surfaces: a render before the hook report is written swaps already', async ($, on) => {
+  const { files } = host(on, { env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, files: { [`${DIR}/prompt.md`]: BODY } })
+  const first = await $.prompt.compose(facts([], ['lean', 'print']))
+  expect(ids(first.sections)).toEqual(SWAPPED)
+  files.set(`${DIR}/state/sessions/sess-1.json`, JSON.stringify(REPORT))
+  const second = await $.prompt.compose(facts([], ['lean', 'print']))
+  expect(ids(second.sections)).toEqual(SWAPPED)
+  expect(record(files).why).toBe('ok')
 })
 
 // ---- What the prompt becomes (finding mod#1) -----------------------------------------------
@@ -329,10 +374,23 @@ for (const [name, h] of Object.entries<Host>({
   })
 }
 
-test('websearch.md touches no other tool, and a query that has the text already', async ($, on) => {
+test('websearch.md touches no other tool, and a query that already starts with it and a blank line', async ($, on) => {
   expect((await searched($, on, { files: { [SEARCH]: 'text' } }, 'q', 'mcp__lab__search'))[0]).toBe('q')
   expect(withSearchText(' text ', 'text\n\nq')).toBe('text\n\nq')
   expect(withSearchText('text', 'q')).toBe('text\n\nq')
+})
+
+// Audit 26-12-15, websearch.md 1: the check was query.includes(text).
+test('websearch.md: a query that only contains the text, or starts with it without a blank line, still gets it', async ($, on) => {
+  expect((await searched($, on, { files: { [SEARCH]: 'English\n' } }, 'English grammar rules'))[0]).toBe('English\n\nEnglish grammar rules')
+  expect(withSearchText('English', 'rules of English')).toBe('English\n\nrules of English')
+  expect(withSearchText('English', 'English\nrules')).toBe('English\n\nEnglish\nrules')
+})
+
+// Audit 26-12-15, websearch.md 3: a blank query became websearch.md alone.
+test('websearch.md: a blank query goes on as it came', async ($, on) => {
+  expect((await searched($, on, { files: { [SEARCH]: 'PROTO' } }, ''))[0]).toBe('')
+  expect(withSearchText('PROTO', ' \n\t')).toBe(' \n\t')
 })
 
 test('formatStatus: websearch.md shows only when it is there', () => {
@@ -341,6 +399,16 @@ test('formatStatus: websearch.md shows only when it is there', () => {
   expect(line({ state: 'ok', text: 'four' })).toEqual(['websearch.md: 4 characters, put before each WebSearch query'])
   expect(line({ state: 'ok', text: ' ' })).toEqual(['websearch.md: only whitespace, so WebSearch queries are left as they are'])
   expect(line({ state: 'unreadable', error: 'x' })).toEqual(['websearch.md: unreadable (x)'])
+})
+
+// Audit 26-12-15, websearch.md 2: while off, the line still said the text went before each query.
+test('status while off: websearch.md is not put before queries until /souffleur on', async ($, on) => {
+  host(on, { files: { [SEARCH]: 'four', [`${DIR}/off`]: '' } })
+  const lines = (await run($, 'status')).split('\n').filter(l => l.startsWith('websearch.md'))
+  expect(lines).toEqual(['websearch.md: 4 characters; WebSearch queries are left as they are until /souffleur on'])
+  const off = (search: typeof baseFacts.search) => formatStatus({ ...baseFacts, off: true, search }).split('\n').filter(l => l.startsWith('websearch.md'))
+  expect(off({ state: 'ok', text: ' ' })).toEqual(['websearch.md: only whitespace, so WebSearch queries are left as they are'])
+  expect(off({ state: 'unreadable', error: 'x' })).toEqual(['websearch.md: unreadable (x)'])
 })
 
 test('drop-sections: drops the engine sections it names, never a section of another plugin', async ($, on) => {
@@ -976,14 +1044,52 @@ test('status explains a pass-through session', async ($, on) => {
   expect(await run($, 'status')).toContain('Prompt: not swapped: -p runs and Agent SDK sessions bring their own system prompt (entrypoint sdk-cli)')
 })
 
-test('status explains a claude -p inside a Desktop session, and a Desktop session without a report', async ($, on) => {
-  host(on, { files: { [`${DIR}/state/compose/sess-1.json`]: composed({ swapped: false, why: 'headless', surfaces: [] }) } })
-  expect(await run($, 'status')).toContain("this session's hook report says its CLI is not the Desktop app's: a claude -p started inside a Desktop session")
+const HEADLESS_DESKTOP = { [`${DIR}/state/compose/sess-1.json`]: composed({ swapped: false, why: 'headless', surfaces: [] }) }
+
+test('status: a claude-desktop session passed through because CLAUDECODE is set says so', async ($, on) => {
+  host(on, { env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDECODE: '1' }, files: { ...HEADLESS_DESKTOP, ...reportFile({ surface: 'other' }) } })
+  const out = await run($, 'status')
+  expect(out).toContain(
+    "Prompt: not swapped: -p runs and Agent SDK sessions bring their own system prompt (entrypoint claude-desktop, but CLAUDECODE is set in this CLI's environment, as Claude Code sets it for the commands a session runs: a claude started inside another session, such as a claude -p from a Desktop session's Bash tool)",
+  )
+  expect(out).not.toContain('hook report says')
 })
 
-test('status explains a Desktop session whose report is missing', async ($, on) => {
+test('status: a claude-desktop session passed through because its report says other says so', async ($, on) => {
+  host(on, { env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, files: { ...HEADLESS_DESKTOP, ...reportFile({ surface: 'other' }) } })
+  const out = await run($, 'status')
+  expect(out).toContain("(entrypoint claude-desktop, but this session's hook report says its CLI is not the Desktop app's: a claude that inherited the entrypoint)")
+  expect(out).not.toContain('CLAUDECODE')
+})
+
+test('status: a claude-desktop headless record with neither CLAUDECODE nor an other report names both reasons', async ($, on) => {
+  host(on, { env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, files: HEADLESS_DESKTOP })
+  expect(await run($, 'status')).toContain(
+    "(entrypoint claude-desktop, but CLAUDECODE was set or this session's hook report said its CLI is not the Desktop app's: a claude started inside another session)",
+  )
+})
+
+// Audit 26-12-15, part one 1.5: the Prompt line said the report was not there while the Hook line
+// said the hook failed at find-cli.
+test('status after a Desktop render without surfaces whose hook failed before it classified: swapped, and the Hook line says where it failed', async ($, on) => {
+  host(on, {
+    env: { SOUFFLEUR_DIR: DIR, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' },
+    files: { [`${DIR}/prompt.md`]: BODY, ...reportFile({ surface: '', cli: '', key: '', marker: NO_CLI_MARKER, action: 'failed', step: 'find-cli', error: 'ps hung' }) },
+  })
+  await $.prompt.compose(facts([], ['lean', 'print']))
+  const out = await run($, 'status')
+  expect(out).toContain('Prompt: swapped in; layout lean')
+  expect(out).toContain('Hook: failed at find-cli: ps hung')
+})
+
+test('status: a no-report record an earlier build wrote is explained, not shown as an unknown reason', async ($, on) => {
   host(on, { files: { [`${DIR}/state/compose/sess-1.json`]: composed({ swapped: false, why: 'no-report', surfaces: [] }) } })
-  expect(await run($, 'status')).toContain('Prompt: not swapped: this Desktop build composes without surfaces')
+  const out = await run($, 'status')
+  expect(out).toContain(
+    'Prompt: not swapped, by an earlier souffleur build that passed a Desktop session without surfaces through when its hook report was missing; this build no longer waits for the report there, and the next request writes a new record; layout lean',
+  )
+  expect(out).not.toContain('(no-report)')
+  expect(out).not.toContain('this Desktop build composes without surfaces')
 })
 
 test('status shows where a Desktop install failed', async ($, on) => {
@@ -1047,6 +1153,7 @@ const baseFacts: StatusFacts = {
   consent: false,
   uninstall: false,
   session: 'sess-1',
+  claudecode: false,
   skipped: true,
   recordWrite: undefined,
   compose: { state: 'missing' },
