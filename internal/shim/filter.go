@@ -17,8 +17,9 @@ const (
 	endParent = "parent gone"  // the CLI exited while Desktop's stdin was still open
 )
 
-// parentPoll is how often the filter checks that the CLI it feeds is still its parent.
-const parentPoll = time.Second
+// parentPoll is how often the filter checks that the CLI it feeds is still its parent. On macOS
+// this check is all that ends a filter whose CLI died while Desktop's stdin stays open.
+const parentPoll = 250 * time.Millisecond
 
 // Filter is the filter role (SOUFFLEUR_FILTER=1, docs/design.md "The shim"): it copies stdin to
 // stdout through rewrite, writes its record, and exits. It does not return.
