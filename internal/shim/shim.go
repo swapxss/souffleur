@@ -13,7 +13,7 @@
 // mcp_set_servers are parsed and rewritten (transform.go); every other line is forwarded byte for
 // byte, and any failure falls back to forwarding the line unchanged.
 //
-// Everything else (not a stream-json session, no config directory, the off switch, a config
+// Everything else (not a stream-json session, arguments that cannot be read, no config directory, the off switch, a config
 // schema newer than this build, a filter that cannot be started) execs the real CLI with stdin
 // untouched. On every path the real CLI finds SOUFFLEUR_SHIM in its environment saying which one
 // was taken.
@@ -57,6 +57,7 @@ const (
 	whyNoConfig    = "no-config"
 	whySchema      = "schema"
 	whyNotStream   = "not-stream"
+	whyArgsEnv     = "args-env-unparsed"
 	whySpawnFailed = "spawn-failed"
 )
 
@@ -117,8 +118,14 @@ func Run(self, real string) {
 	os.Unsetenv(filterRecordEnv)
 	s := newShim(real)
 	argv := os.Args
+	args, fromEnv, err := cliArgs(argv)
+	if fromEnv {
+		s.rec.Args = "env"
+	}
 	switch {
-	case !wantsStreamJSON(argv):
+	case err != nil:
+		s.passthrough(argv, whyArgsEnv, err)
+	case !wantsStreamJSON(args):
 		s.passthrough(argv, whyNotStream, nil)
 	case !isDir(s.dir):
 		s.passthrough(argv, whyNoConfig, nil)
@@ -250,6 +257,40 @@ func (s *shim) setMarker(mode, why string) {
 		Dir:    config.DirHash(),
 	}
 	os.Setenv(marker.Env, m.String())
+}
+
+// argsEnvFlag, as the first argument, tells the CLI (2.1.343 and later) to read its arguments from
+// argsEnvVar, which holds them as one JSON list of strings. Desktop can start the CLI that way, so
+// that the arguments do not show in the process list.
+const (
+	argsEnvFlag = "--args-from-env"
+	argsEnvVar  = "CLAUDE_CODE_ARGS_FROM_ENV"
+)
+
+// cliArgs is argv as the CLI will understand it: with argsEnvFlag first, the listed arguments
+// take the flag's place and the rest of argv follows them. It only informs the shim's decision;
+// the CLI gets argv and the variable exactly as they came. A value the CLI would refuse (2.1.345:
+// anything but a list of strings, so null inside it too) is an error, and the CLI then says so
+// itself.
+func cliArgs(argv []string) (args []string, fromEnv bool, err error) {
+	if len(argv) < 2 || argv[1] != argsEnvFlag {
+		return argv, false, nil
+	}
+	var list []*string // pointers, because a plain string would take null for ""
+	if err := json.Unmarshal([]byte(os.Getenv(argsEnvVar)), &list); err != nil {
+		return nil, true, fmt.Errorf("%s: %w", argsEnvVar, err)
+	}
+	if list == nil {
+		return nil, true, fmt.Errorf("%s: null, not a list", argsEnvVar)
+	}
+	args = append(args, argv[0])
+	for i, a := range list {
+		if a == nil {
+			return nil, true, fmt.Errorf("%s: item %d is null, not a string", argsEnvVar, i)
+		}
+		args = append(args, *a)
+	}
+	return append(args, argv[2:]...), true, nil
 }
 
 func wantsStreamJSON(argv []string) bool {

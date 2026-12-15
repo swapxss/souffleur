@@ -122,6 +122,7 @@ const fakeCLI = `#!/bin/sh
 printf '%s\n' "$@" > "$OUT/args"
 printf '%s\n' "${CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT-__unset__}" > "$OUT/gate"
 printf '%s\n' "${SOUFFLEUR_SHIM-__unset__}" > "$OUT/marker"
+printf '%s\n' "${CLAUDE_CODE_ARGS_FROM_ENV-__unset__}" > "$OUT/argsenv"
 printf '%s|%s\n' "${SOUFFLEUR_FILTER-__unset__}" "${SOUFFLEUR_FILTER_RECORD-__unset__}" > "$OUT/filterenv"
 printf '%s %s\n' "$$" "$PPID" > "$OUT/pids"
 case "${FAKE_MODE:-read}" in
@@ -209,7 +210,7 @@ func (r *rig) env(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		switch k, _, _ := strings.Cut(kv, "="); k {
-		case gateVar, marker.Env, config.EnvDir, FilterEnv, filterRecordEnv, appendHelperEnv,
+		case gateVar, marker.Env, config.EnvDir, FilterEnv, filterRecordEnv, argsEnvVar, appendHelperEnv,
 			"HOME", "OUT", "FAKE_MODE", "FAKE_EXIT", "GORACE":
 			continue
 		}

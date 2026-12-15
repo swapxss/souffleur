@@ -26,7 +26,8 @@ type Record struct {
 	Real      string              `json:"real"`
 	Mode      string              `json:"mode"`                // as in the marker
 	Why       string              `json:"why"`                 // as in the marker
-	Error     string              `json:"error,omitempty"`     // with spawn-failed: what failed
+	Args      string              `json:"args,omitempty"`      // "env": the CLI's arguments came through CLAUDE_CODE_ARGS_FROM_ENV
+	Error     string              `json:"error,omitempty"`     // with spawn-failed and args-env-unparsed: what failed
 	Gate      string              `json:"gate,omitempty"`      // "added", "already-set", "not-added"
 	Filter    int                 `json:"filter,omitempty"`    // the filter's pid, in rewrite mode
 	End       string              `json:"end,omitempty"`       // why the filter stopped: "stdin closed", "pipe broken", "parent gone"

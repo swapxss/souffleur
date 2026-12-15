@@ -1061,6 +1061,17 @@ test('formatStatus: a report from before marker states falls back on present and
   )
 })
 
+test('formatStatus: the shim did not recognise how Desktop started the CLI', () => {
+  for (const why of ['not-stream', 'args-env-unparsed']) {
+    expect(formatStatus(withReport({ marker: { ...REPORT.marker, mode: 'passthrough', why } }))).toContain(
+      `Shim: build 0.1.0+3c91ecc, mode passthrough (${why})\n  Warning: Desktop started this CLI in a way the shim does not recognise, so the text Desktop appends went through unchanged.\n  Look for a souffleur update.`,
+    )
+  }
+  for (const [mode, why] of [['passthrough', 'off'], ['rewrite', 'ok']]) {
+    expect(formatStatus(withReport({ marker: { ...REPORT.marker, mode, why } }))).not.toContain('does not recognise')
+  }
+})
+
 test('formatStatus: the shim reads another config directory', () => {
   expect(formatStatus(withReport({ marker: { ...REPORT.marker, sameDir: false } }))).toContain(
     'Shim: build 0.1.0+3c91ecc, mode rewrite (ok); it reads another config directory than this session (SOUFFLEUR_DIR reaches it only from the environment Desktop starts with)',

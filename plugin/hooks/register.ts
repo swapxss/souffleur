@@ -696,7 +696,17 @@ const markerLines = (report: Record<string, unknown>): string[] => {
         m.sameDir === false
           ? '; it reads another config directory than this session (SOUFFLEUR_DIR reaches it only from the environment Desktop starts with)'
           : ''
-      return [`Shim: build ${build || 'unknown'}, mode ${str(m.mode) || 'unknown'} (${str(m.why) || 'no reason'})${older}${elsewhere}`]
+      const why = str(m.why)
+      // Every Desktop session is a stream-json one, so a shim that saw no such arguments, or could
+      // not read them, met a way of starting the CLI it does not know.
+      const unrecognised =
+        why === 'not-stream' || why === 'args-env-unparsed'
+          ? [
+              '  Warning: Desktop started this CLI in a way the shim does not recognise, so the text Desktop appends went through unchanged.',
+              '  Look for a souffleur update.',
+            ]
+          : []
+      return [`Shim: build ${build || 'unknown'}, mode ${str(m.mode) || 'unknown'} (${why || 'no reason'})${older}${elsewhere}`, ...unrecognised]
     }
     default:
       return [`Shim: marker state ${state}`]

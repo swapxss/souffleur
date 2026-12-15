@@ -214,6 +214,9 @@ func describeMarker(rep sessionReport) string {
 		if m.Build != "" && rep.Build != "" && m.Build != rep.Build {
 			s += "; the plugin is at " + rep.Build
 		}
+		if m.Why == "not-stream" || m.Why == "args-env-unparsed" {
+			s += "; Desktop started this CLI in a way the shim does not recognise, so Desktop's text went through unchanged: look for a souffleur update"
+		}
 		if m.SameDir != nil && !*m.SameDir {
 			s += "; it reads another config directory than the hook (SOUFFLEUR_DIR reaches the shim only from the environment Desktop starts with)"
 		}

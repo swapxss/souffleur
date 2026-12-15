@@ -22,7 +22,7 @@ type Marker struct {
 	V      int
 	Build  string
 	Mode   string // "rewrite" or "passthrough"
-	Why    string // "ok", "off", "no-config", "schema", "not-stream", "spawn-failed"
+	Why    string // "ok", "off", "no-config", "schema", "not-stream", "args-env-unparsed", "spawn-failed"
 	Pid    int
 	Schema int
 	Dir    string // first 12 hex digits of the sha256 of the shim's config directory
