@@ -1,0 +1,50 @@
+name: Install check
+
+# Manual: prove that the commands in the README work end to end — add the marketplace from
+# GitHub, install the plugin, and look at what landed in the plugin cache. The CI job next to it
+# validates the manifests; this one downloads the release archive and checks its sha256 the way a
+# user's Claude Code does.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    env:
+      CLAUDE_CODE_VERSION: 2.1.345
+      DISABLE_AUTOUPDATER: "1"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --global "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - run: claude --version
+
+      - name: marketplace add
+        run: claude plugin marketplace add swapxss/souffleur
+      - name: install
+        run: claude plugin install souffleur@souffleur
+
+      - name: list
+        run: claude plugin list
+      - name: details
+        run: claude plugin details souffleur
+
+      - name: what landed in the cache
+        run: |
+          set -eu
+          root=$(find "$HOME/.claude/plugins" -maxdepth 4 -type d -name 'souffleur*' | head -1)
+          echo "plugin dir: $root"
+          find "$root" -maxdepth 2 -printf '%M %s %P\n' | sort -k3
+          # The hook runs `sh "$CLAUDE_PLUGIN_ROOT/launch.sh"`, so it has to be executable.
+          test -x "$root/launch.sh"
+          test -f "$root/dist/BUILD"
+          test -f "$root/hooks/hooks.json"
+          echo "BUILD: $(cat "$root/dist/BUILD")"
+          # The mod is loaded by the CLI, not by us: a syntax error here shows up as a hook error.
+          sh -n "$root/launch.sh"
