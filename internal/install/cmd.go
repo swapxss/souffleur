@@ -125,7 +125,7 @@ func resolveTarget(p string) (Target, error) {
 	}
 	for _, c := range candidates {
 		t, ok := targetForCLI(c)
-		if !ok {
+		if !ok || t.Key == "" { // no Key: a fixed-path copy of a version that is gone
 			continue
 		}
 		if _, err := os.Lstat(t.Exe); err == nil || isRegular(t.realPath()) {

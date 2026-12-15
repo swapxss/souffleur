@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,9 @@ func targetForCLI(exe string) (Target, bool) {
 	if t, ok := desktopTarget(exe); ok {
 		return t, true
 	}
+	if t, ok := fixedCopyTarget(exe); ok {
+		return t, true
+	}
 	return sshTarget(exe)
 }
 
@@ -62,17 +66,9 @@ func targetForCLI(exe string) (Target, bool) {
 // /private/var), and the target is always spelled under desktopRoot(), as Discover spells it,
 // so both spellings name the same record and lock.
 func desktopTarget(exe string) (Target, bool) {
-	base := filepath.Base(exe)
-	if base != "claude" && base != "claude"+realSuffix {
-		return Target{}, false
-	}
-	macos := filepath.Dir(exe)
-	contents := filepath.Dir(macos)
-	app := filepath.Dir(contents)
-	root := filepath.Dir(app)
+	root, ok := bundleParent(exe)
 	versionDir := filepath.Dir(root)
-	if filepath.Base(macos) != "MacOS" || filepath.Base(contents) != "Contents" ||
-		filepath.Base(app) != "claude.app" || filepath.Base(filepath.Dir(versionDir)) != "claude-code" {
+	if !ok || filepath.Base(filepath.Dir(versionDir)) != "claude-code" {
 		return Target{}, false
 	}
 	version, hash := filepath.Base(versionDir), filepath.Base(root)
@@ -84,7 +80,7 @@ func desktopTarget(exe string) (Target, bool) {
 		return Target{}, false
 	}
 	root = filepath.Join(cc, version, hash)
-	app = filepath.Join(root, "claude.app")
+	app := filepath.Join(root, "claude.app")
 	return Target{
 		Kind: KindDesktop,
 		Key:  version + "-" + hash,
@@ -92,6 +88,97 @@ func desktopTarget(exe string) (Target, bool) {
 		App:  app,
 		Exe:  filepath.Join(app, "Contents", "MacOS", "claude"),
 	}, true
+}
+
+// bundleParent is the directory holding the claude.app that exe, its claude or claude.real, is in.
+func bundleParent(exe string) (dir string, ok bool) {
+	base := filepath.Base(exe)
+	macos := filepath.Dir(exe)
+	contents := filepath.Dir(macos)
+	app := filepath.Dir(contents)
+	if (base != "claude" && base != "claude"+realSuffix) || filepath.Base(macos) != "MacOS" ||
+		filepath.Base(contents) != "Contents" || filepath.Base(app) != "claude.app" {
+		return "", false
+	}
+	return filepath.Dir(app), true
+}
+
+// fixedDir, beside claude-code, is where Desktop 19.9903.1 keeps up to two copies ("a" and "b") of
+// the CLI it installed. It starts sessions from a copy for as long as the copy is the installed
+// build and carries Anthropic's signature, so a new version runs from there until the shim is in
+// its version directory. A copy made after that fails the signature check, and Desktop then
+// starts the version directory's own CLI, the shim.
+const fixedDir = "claude-code-fixed"
+
+// fixedCopyTarget maps such a copy to the version directory it was made from, where the shim goes.
+// When none matches, this is still Desktop's CLI: the target has a Kind and nothing else.
+func fixedCopyTarget(exe string) (Target, bool) {
+	slot, ok := bundleParent(exe)
+	if !ok || !keyPart.MatchString(filepath.Base(slot)) {
+		return Target{}, false
+	}
+	want := filepath.Join(filepath.Dir(filepath.Clean(desktopRoot())), fixedDir)
+	if dir := filepath.Dir(slot); dir != want && !sameDir(dir, want) {
+		return Target{}, false
+	}
+	if t, ok := copiedFrom(exe); ok {
+		return t, true
+	}
+	return Target{Kind: KindDesktop}, true
+}
+
+// copiedFrom finds the version directory whose CLI the copy at exe was made from: the one with
+// the same Info.plist, which holds the version and which install leaves alone. Two builds of one
+// version are told apart by the program itself, or by its backup where the shim already took the
+// program's place.
+func copiedFrom(exe string) (Target, bool) {
+	plist := func(exe string) string { return filepath.Join(filepath.Dir(filepath.Dir(exe)), "Info.plist") }
+	want, err := readSmall(plist(exe))
+	if err != nil {
+		return Target{}, false
+	}
+	all, _, _ := scanDesktopRoot(desktopRoot())
+	var same []Target
+	for _, t := range all {
+		if got, err := readSmall(plist(t.Exe)); err == nil && bytes.Equal(got, want) {
+			same = append(same, t)
+		}
+	}
+	if len(same) == 1 {
+		return same[0], true
+	}
+	for _, t := range same {
+		backup := filepath.Join(backupDir(t.Key), "claude.app", "Contents", "MacOS", "claude")
+		if sameProgram(exe, t.Exe) || sameProgram(exe, backup) {
+			return t, true
+		}
+	}
+	return Target{}, false
+}
+
+// sameProgram reports whether a and b, signed programs, are the same build: equal sizes and equal
+// last 8 MB. A Mach-O ends with its code signature, which lists a hash of every page before it;
+// for a CLI of 318 MB that is about 2.5 MB.
+func sameProgram(a, b string) bool {
+	tail := func(path string) ([]byte, int64) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, -1
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil, -1
+		}
+		buf := make([]byte, min(fi.Size(), 8<<20))
+		if _, err := f.ReadAt(buf, fi.Size()-int64(len(buf))); err != nil {
+			return nil, -1
+		}
+		return buf, fi.Size()
+	}
+	ta, na := tail(a)
+	tb, nb := tail(b)
+	return na >= 0 && na == nb && bytes.Equal(ta, tb)
 }
 
 // sshTarget matches $HOME/.claude/remote/ccd-cli/<name> (or <name>.real). Unlike the
@@ -217,9 +304,27 @@ func discoverSSH(root string) []Target {
 	return ts
 }
 
-func (t Target) realPath() string       { return t.Exe + realSuffix }
-func (t Target) stagedPath() string     { return t.Exe + stagedSuffix }
-func (t Target) realStagedPath() string { return t.Exe + realSuffix + stagedSuffix }
+func (t Target) realPath() string { return t.Exe + realSuffix }
+
+// stageDir is where a Desktop install signs and tries the two programs before they go into the
+// bundle: a plain directory beside claude.app, never inside it. macOS checks the whole bundle of a
+// notarized program at its first launch, and one with files its signature does not list is
+// "damaged and can't be opened": a dialog, and a launch that waits for its answer.
+func (t Target) stageDir() string { return filepath.Join(t.Root, "claude"+stagedSuffix) }
+
+func (t Target) stagedPath() string {
+	if t.Kind == KindDesktop {
+		return filepath.Join(t.stageDir(), "claude")
+	}
+	return t.Exe + stagedSuffix
+}
+
+func (t Target) realStagedPath() string {
+	if t.Kind == KindDesktop {
+		return filepath.Join(t.stageDir(), "claude"+realSuffix)
+	}
+	return t.Exe + realSuffix + stagedSuffix
+}
 
 func (t Target) recordPath() string {
 	if t.Kind == KindSSH {

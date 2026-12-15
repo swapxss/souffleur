@@ -106,7 +106,7 @@ func freshDesktop(r *run, self string, f found, bs backups) error {
 		step{"stage-real", func() (string, error) { return stageReal(r.ctx, t, ent) }},
 		step{"stage-shim", func() (string, error) { return stageSignedShim(r.ctx, t, self, ent) }},
 		step{"preflight", func() (string, error) { return preflight(r.ctx, t.stagedPath()) }},
-		step{"swap", func() (string, error) { return swap(t) }},
+		step{"swap", func() (string, error) { return swapBoth(t) }},
 		step{"seal", func() (string, error) { return seal(r.ctx, t, ent) }},
 		step{"record", func() (string, error) { return record(t, newRecord(LayoutResign, sum, bk.dir)) }},
 	)
@@ -182,9 +182,9 @@ func (r *run) rollbackFresh(bk *backup) error {
 			return "no record left", err
 		}},
 		step{"restore", func() (string, error) {
-			if bk == nil {
-				// Nothing after the check changed the bundle.
-				left, err := removeStagedFiles(t)
+			left, err := removeStagedFiles(t)
+			if err != nil || bk == nil {
+				// Without a backup nothing has changed the bundle yet.
 				return left + "nothing else to undo", err
 			}
 			restored, removed, err := restoreTree(r.ctx, t.App, bk)
@@ -194,7 +194,7 @@ func (r *run) rollbackFresh(bk *backup) error {
 			if err != nil {
 				return "", fmt.Errorf("%w; the backup stays in %s", err, bk.dir)
 			}
-			return fmt.Sprintf("restored %d paths and removed %d; the bundle matches the backup", restored, removed),
+			return fmt.Sprintf("%srestored %d paths and removed %d; the bundle matches the backup", left, restored, removed),
 				dropBackup(bk.dir)
 		}},
 	)
@@ -233,9 +233,15 @@ func upgradeDesktop(r *run, self string, old Record, adopting bool) error {
 			return fmt.Sprintf("%d entitlements from claude.real", n), err
 		}},
 		step{"stage-shim", func() (string, error) { return stageSignedShim(r.ctx, t, self, ent) }},
-		step{"preflight", func() (string, error) { return preflight(r.ctx, t.stagedPath()) }},
+		step{"preflight", func() (string, error) {
+			// The staged shim needs the real CLI beside it. The link is removed with stageDir.
+			if err := os.Link(t.realPath(), t.realStagedPath()); err != nil {
+				return "", fmt.Errorf("link claude.real for the preflight: %w", err)
+			}
+			return preflight(r.ctx, t.stagedPath())
+		}},
 		step{"swap", func() (string, error) {
-			d, err := swap(t)
+			d, err := swapShim(t)
 			swapped = err == nil
 			return d, err
 		}},
@@ -406,41 +412,76 @@ func dropBackupStep(dir string) step {
 	}}
 }
 
-// stageReal is step 4: clone claude, sign the clone, rename it to claude.real.
+// stageReal is step 4: clone claude into stageDir as claude.real and sign the clone.
 func stageReal(ctx context.Context, t Target, ent string) (string, error) {
 	staged := t.realStagedPath()
+	if err := os.MkdirAll(t.stageDir(), 0o755); err != nil {
+		return "", err
+	}
 	if err := removeIfExists(staged); err != nil {
 		return "", err
 	}
 	if err := cloneFile(ctx, t.Exe, staged); err != nil {
 		return "", err
 	}
-	if err := sign(ctx, staged, ent); err != nil {
+	// Left alone, codesign makes the identifier from the file name, with a hash that changes with
+	// every version.
+	if err := sign(ctx, staged, ent, "-i", "claude"+realSuffix); err != nil {
 		return "", err
 	}
-	if err := os.Rename(staged, t.realPath()); err != nil {
-		return "", err
-	}
-	return "claude cloned and signed ad hoc as claude.real", nil
+	return fmt.Sprintf("claude cloned to %s and signed ad hoc", t.inRoot(staged)), nil
 }
 
 // stageSignedShim is step 5.
 func stageSignedShim(ctx context.Context, t Target, self, ent string) (string, error) {
+	if err := os.MkdirAll(t.stageDir(), 0o755); err != nil {
+		return "", err
+	}
 	if err := stageShim(ctx, self, t.stagedPath()); err != nil {
 		return "", err
 	}
 	if err := sign(ctx, t.stagedPath(), ent); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("build %s copied to %s and signed", build.Version, filepath.Base(t.stagedPath())), nil
+	return fmt.Sprintf("build %s copied to %s and signed", build.Version, t.inRoot(t.stagedPath())), nil
 }
 
-// swap is step 7. A CLI that is already running keeps the inode it started from.
+// swapBoth is step 7 of a fresh install, the first change to the bundle. claude.real goes first:
+// a Desktop launch between the two renames still finds its own CLI at claude.
+func swapBoth(t Target) (string, error) {
+	if err := os.Rename(t.realStagedPath(), t.realPath()); err != nil {
+		return "", err
+	}
+	d, err := swapShim(t)
+	return "claude.real is in place; " + d, err
+}
+
+// swapShim puts the staged shim in claude's place and removes what is left of the staging.
+func swapShim(t Target) (string, error) {
+	d, err := swap(t)
+	if err != nil {
+		return "", err
+	}
+	// The shim is in place whether or not this works; the next check step removes what stays.
+	_ = os.RemoveAll(t.stageDir())
+	return d, nil
+}
+
+// swap renames the staged shim over the CLI. One that is already running keeps the inode it
+// started from.
 func swap(t Target) (string, error) {
 	if err := os.Rename(t.stagedPath(), t.Exe); err != nil {
 		return "", err
 	}
-	return filepath.Base(t.stagedPath()) + " is now " + filepath.Base(t.Exe), nil
+	return t.inRoot(t.stagedPath()) + " is now " + filepath.Base(t.Exe), nil
+}
+
+// inRoot is path as seen from the target's directory, for messages.
+func (t Target) inRoot(path string) string {
+	if rel, err := filepath.Rel(t.Root, path); err == nil {
+		return rel
+	}
+	return path
 }
 
 // seal is step 8.
@@ -488,8 +529,8 @@ func moveRealBack(t Target) (moved bool, err error) {
 	return true, err
 }
 
-// removeStagedFiles removes what an interrupted run can leave: *.staged files anywhere in
-// the bundle (or beside an SSH host's CLI) and a staged record. It returns a description
+// removeStagedFiles removes what an interrupted run can leave: the stage directory and *.staged
+// files anywhere in the bundle (or beside an SSH host's CLI), and a staged record. It returns a description
 // for the step's line, empty when there was nothing.
 func removeStagedFiles(t Target) (string, error) {
 	var found []string
@@ -500,6 +541,9 @@ func removeStagedFiles(t Target) (string, error) {
 			}
 			return nil
 		})
+		if _, err := os.Lstat(t.stageDir()); err == nil {
+			found = append(found, t.stageDir())
+		}
 	} else {
 		for _, p := range []string{t.stagedPath(), t.realStagedPath(), t.stagedPath() + realSuffix} {
 			if _, err := os.Lstat(p); err == nil {
@@ -512,7 +556,7 @@ func removeStagedFiles(t Target) (string, error) {
 	}
 	var names []string
 	for _, p := range found {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.RemoveAll(p); err != nil {
 			return "", err
 		}
 		names = append(names, filepath.Base(p))

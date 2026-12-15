@@ -72,7 +72,9 @@ var ErrBusy = errors.New("another install holds the lock")
 // TargetForCLI maps the executable path of a running CLI (claude, claude.real, F or F.real)
 // to its target. ok is false for anything that is not a Desktop or SSH-host CLI: a Desktop CLI
 // sits under Desktop's own claude-code directory (in the home directory, compared with
-// symlinks resolved), whatever else has the same shape.
+// symlinks resolved), whatever else has the same shape. A CLI running from Desktop's
+// claude-code-fixed maps to the version directory it is a copy of; when that directory is gone,
+// ok is true and the target has only its Kind (no Key): a Desktop CLI with nothing to install into.
 func TargetForCLI(exe string) (t Target, ok bool) { return targetForCLI(exe) }
 
 // Discover lists every target on this machine: Desktop version directories on macOS,

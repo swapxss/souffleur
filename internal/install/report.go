@@ -388,6 +388,7 @@ func (d *doctorRun) checkLeftovers(t Target) {
 			}
 			return nil
 		})
+		add(t.stageDir())
 	} else {
 		add(t.stagedPath())
 		add(t.realStagedPath())

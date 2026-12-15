@@ -57,6 +57,72 @@ func TestTargetForCLI(t *testing.T) {
 	}
 }
 
+// fixedCopy makes the copy of tg's claude.app that Desktop runs sessions from, and returns its claude.
+func fixedCopy(t *testing.T, tg Target, slot string) string {
+	t.Helper()
+	dst := filepath.Join(filepath.Dir(desktopRoot()), "claude-code-fixed", slot, "claude.app")
+	for _, rel := range []string{"Info.plist", "MacOS/claude"} {
+		write(t, filepath.Join(dst, "Contents", rel), readFile(t, filepath.Join(tg.App, "Contents", rel)), 0o755)
+	}
+	return filepath.Join(dst, "Contents", "MacOS", "claude")
+}
+
+// A new version runs from Desktop's fixed-path copy until the shim is in its version directory,
+// so the copy has to lead there.
+func TestTargetForFixedCopy(t *testing.T) {
+	home, _ := sandbox(t)
+	old := fakeDesktop(t, home, "2.1.345", "aaaaaaaaaaaa")
+	tg := fakeDesktop(t, home, "2.1.346", "bbbbbbbbbbbb")
+	expect := func(what, exe string, want Target, wantOK bool) {
+		t.Helper()
+		if got, ok := TargetForCLI(exe); ok != wantOK || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: TargetForCLI(%s) = %+v, %v; want %+v, %v", what, exe, got, ok, want, wantOK)
+		}
+	}
+	a, b := fixedCopy(t, old, "a"), fixedCopy(t, tg, "b")
+	expect("slot a", a, old, true)
+	expect("slot b", b, tg, true)
+	if got, err := resolveTarget(filepath.Dir(b)); err != nil || got.Key != tg.Key {
+		t.Errorf("souffleur install <copy>: %+v, %v", got, err)
+	}
+
+	// The shim goes into the version directory, the copy keeps running and still leads there.
+	self := fakeSelf(t, home)
+	if action, err := Install(tg, self, os.Stderr); err != nil || action != "installed" {
+		t.Fatalf("install: %s, %v", action, err)
+	}
+	expect("after the install", b, tg, true)
+
+	// Two builds of one version: the program decides, or its backup once the shim is there.
+	other := fakeDesktop(t, home, "2.1.346", "cccccccccccc")
+	expect("two builds, the copy's has the shim", b, tg, true)
+	expect("two builds, the copy's does not", fixedCopy(t, other, "a"), other, true)
+
+	// Nothing on disk matches: Desktop's CLI all the same, with nothing to install into.
+	nowhere := Target{Kind: KindDesktop}
+	os.RemoveAll(tg.Root)
+	os.RemoveAll(other.Root)
+	expect("the version directory is gone", b, nowhere, true)
+	if _, err := resolveTarget(b); err == nil {
+		t.Error("souffleur install took a copy of a version that is gone")
+	}
+	os.Remove(filepath.Join(filepath.Dir(filepath.Dir(b)), "Info.plist"))
+	expect("a copy without Info.plist", b, nowhere, true)
+
+	// The same shape elsewhere, or deeper in the folder, is not Desktop's copy.
+	support := filepath.Join(home, "Library", "Application Support")
+	tail := filepath.Join("claude.app", "Contents", "MacOS", "claude")
+	for _, exe := range []string{
+		filepath.Join("/elsewhere/claude-code-fixed/a", tail),
+		filepath.Join(support, "Claude-beta", "claude-code-fixed", "a", tail),
+		filepath.Join(support, "Claude", "claude-code-fixed", "a", "aside", tail),
+		filepath.Join(support, "Claude", "claude-code-fixed", tail),
+		filepath.Join(support, "Claude", "claude-code-fixed", "a", "claude"),
+	} {
+		expect("elsewhere", exe, Target{}, false)
+	}
+}
+
 func TestDiscover(t *testing.T) {
 	home, _ := sandbox(t)
 	a := fakeDesktop(t, home, "2.1.340", "aaaaaaaaaaaa")

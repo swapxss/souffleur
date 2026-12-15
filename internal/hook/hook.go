@@ -176,6 +176,11 @@ func decide(r *Report) {
 		return
 	}
 	r.Surface, r.Key = t.Kind, t.Key
+	if t.Key == "" {
+		r.Action = ActionNone
+		r.Error = "this CLI is one of Desktop's fixed-path copies, and the version directory it was copied from is gone; there is nothing to install into"
+		return
+	}
 	if t.Kind != install.KindDesktop {
 		// An SSH host is set up by hand with `souffleur install`: Desktop may leave plugin
 		// hooks out there, so the hook only reports.

@@ -279,6 +279,9 @@ func checkInstalled(t *testing.T, tg Target) {
 	if got := mustRun(t, tg.Exe, "--version"); !strings.Contains(got, "9.9.9 (Fake CLI)") {
 		t.Errorf("claude --version through the shim = %q", got)
 	}
+	if got := mustRun(t, codesignTool, "-d", "-v", tg.realPath()); !strings.Contains(got, "\nIdentifier=claude.real\n") {
+		t.Errorf("claude.real has another identifier:\n%s", got)
+	}
 	for _, p := range []string{tg.Exe, tg.realPath()} {
 		if got := mustRun(t, codesignTool, "-d", "--entitlements", "-", "--xml", p); !strings.Contains(got, "com.apple.security.cs.allow-jit") {
 			t.Errorf("%s lost its entitlements: %s", p, got)

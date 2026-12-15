@@ -47,7 +47,7 @@ func (f *fakeTools) run(ctx context.Context, name string, args ...string) ([]byt
 	case name == codesignTool:
 		time.Sleep(delay)
 		return fakeCodesign(args)
-	case strings.HasSuffix(name, stagedSuffix) && len(args) == 1 && args[0] == "--version":
+	case strings.Contains(name, stagedSuffix) && len(args) == 1 && args[0] == "--version":
 		if onShim != nil {
 			if err := onShim(name); err != nil {
 				return nil, []byte(err.Error()), errors.New("exit status 1")
@@ -222,8 +222,8 @@ func fakeDesktop(t *testing.T, home, version, hash string) Target {
 func fakeBundle(t *testing.T, cc, version, hash string) string {
 	t.Helper()
 	app := filepath.Join(cc, version, hash, "claude.app")
-	write(t, filepath.Join(app, "Contents", "Info.plist"), "<plist>fake bundle</plist>", 0o644)
-	write(t, filepath.Join(app, "Contents", "MacOS", "claude"), machO(4096, version), 0o755)
+	write(t, filepath.Join(app, "Contents", "Info.plist"), "<plist>fake bundle "+version+"</plist>", 0o644)
+	write(t, filepath.Join(app, "Contents", "MacOS", "claude"), machO(4096, version+" "+hash), 0o755)
 	write(t, filepath.Join(app, "Contents", "_CodeSignature", "CodeResources"), "original seal", 0o644)
 	write(t, filepath.Join(app, "Contents", "Resources", "data.bin"), "resource", 0o600)
 	if err := os.Symlink("data.bin", filepath.Join(app, "Contents", "Resources", "current")); err != nil {

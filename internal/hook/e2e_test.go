@@ -345,6 +345,49 @@ func TestE2EDesktopMarker(t *testing.T) {
 	}
 }
 
+// A new Desktop CLI version first runs from Desktop's fixed-path copy of it. The hook there has to
+// see a Desktop CLI (the mod swaps the body only then) and lead to the version directory.
+func TestE2EFixedCopy(t *testing.T) {
+	const bundle = "claude.app/Contents"
+	plist := func(root, text string) {
+		p := filepath.Join(root, bundle, "Info.plist")
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(text), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name, version string // version in the version directory's Info.plist
+		key, problem  string
+	}{
+		{"of the installed version", "2.1.346", "2.1.346-e2e7c90ab5e3", ""},
+		{"of a version that is gone", "2.1.345", "", "the version directory it was copied from is gone"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newE2E(t)
+			support := filepath.Join(e.home, "Library", "Application Support", "Claude")
+			installed := filepath.Join(support, "claude-code", tt.version, "e2e7c90ab5e3")
+			fixed := filepath.Join(support, "claude-code-fixed", "a")
+			e.standIn(filepath.Join(installed, bundle, "MacOS", "claude"))
+			plist(installed, tt.version)
+			plist(fixed, "2.1.346")
+			cli := filepath.Join(fixed, bundle, "MacOS", "claude")
+			quiet(t, e.viaCLI(cli, ""))
+			r, ok := e.report(session)
+			if !ok {
+				t.Fatal("no report")
+			}
+			wantAction := ActionNoConsent
+			if tt.key == "" {
+				wantAction = ActionNone
+			}
+			if r.Surface != install.KindDesktop || r.Key != tt.key || r.Action != wantAction || !samePath(r.CLI, cli) ||
+				!strings.Contains(r.Error, tt.problem) || (r.Error == "") != (tt.problem == "") {
+				t.Fatalf("report %+v; want surface desktop, key %q, action %s, error %q", r, tt.key, wantAction, tt.problem)
+			}
+		})
+	}
+}
+
 func TestE2EQuietWithoutWork(t *testing.T) {
 	t.Run("not JSON", func(t *testing.T) {
 		e := newE2E(t)

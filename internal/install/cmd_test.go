@@ -347,7 +347,7 @@ func TestDoctor(t *testing.T) {
 		}},
 		{"leftover", "leftover from an interrupted run", func() func() {
 			write(t, tg.stagedPath(), "x", 0o755)
-			return func() { os.Remove(tg.stagedPath()) }
+			return func() { os.RemoveAll(tg.stageDir()) }
 		}},
 		{"ssh leftover", "leftover from an interrupted run", func() func() {
 			write(t, ssh.stagedPath()+realSuffix, "x", 0o755)
@@ -399,7 +399,7 @@ func TestDoctor(t *testing.T) {
 	write(t, tg.stagedPath(), "x", 0o755)
 	code, out := doc()
 	unlock()
-	os.Remove(tg.stagedPath())
+	os.RemoveAll(tg.stageDir())
 	if code != 0 || !strings.Contains(out, "an install is running") {
 		t.Errorf("busy target: exit %d:\n%s", code, out)
 	}

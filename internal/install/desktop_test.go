@@ -155,7 +155,7 @@ func TestDesktopToolFailuresCarryToolOutput(t *testing.T) {
 		{
 			name: "sign real", step: "stage-real", want: "fake codesign: bad entitlements",
 			fail: func(name string, args []string) error {
-				if name == codesignTool && args[0] == "-f" && strings.HasSuffix(args[len(args)-1], ".real.staged") {
+				if name == codesignTool && args[0] == "-f" && strings.HasSuffix(args[len(args)-1], "claude.staged/claude.real") {
 					return errors.New("bad entitlements")
 				}
 				return nil
@@ -171,9 +171,9 @@ func TestDesktopToolFailuresCarryToolOutput(t *testing.T) {
 			},
 		},
 		{
-			name: "preflight exit", step: "preflight", want: "fake claude.staged: dyld: missing symbol",
+			name: "preflight exit", step: "preflight", want: "fake claude: dyld: missing symbol",
 			fail: func(name string, args []string) error {
-				if strings.HasSuffix(name, ".staged") {
+				if strings.HasSuffix(name, "claude.staged/claude") {
 					return errors.New("dyld: missing symbol")
 				}
 				return nil
@@ -217,6 +217,50 @@ func TestDesktopToolFailuresCarryToolOutput(t *testing.T) {
 	}
 }
 
+// macOS refuses the first launch of a notarized bundle that holds files its signature does not
+// list, with a dialog. So until the swap the bundle stays as Desktop left it, and nothing is
+// launched from inside it.
+func TestBundleUntouchedUntilTheSwap(t *testing.T) {
+	home, tools := sandbox(t)
+	tg := fakeDesktop(t, home, "9.9.9", "abcdef012345")
+	self := fakeSelf(t, home)
+	for _, op := range []string{"install", "upgrade"} {
+		before := snapshot(t, tg.App)
+		var checked []string
+		stepHook = func(step string) error {
+			switch step {
+			case "swap", "seal", "record":
+			default:
+				checked = append(checked, step)
+				sameTree(t, op+", after "+step, before, snapshot(t, tg.App))
+			}
+			return nil
+		}
+		launched := 0
+		tools.onShim = func(path string) error {
+			launched++
+			if strings.HasPrefix(path, tg.App+"/") {
+				t.Errorf("%s: the preflight ran %s, inside the bundle", op, path)
+			}
+			if !isRegular(filepath.Join(filepath.Dir(path), "claude.real")) {
+				t.Errorf("%s: no claude.real beside %s", op, path)
+			}
+			return nil
+		}
+		if _, err := Install(tg, self, nil); err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+		stepHook = nil
+		if launched != 1 || !contains(checked, "preflight") {
+			t.Errorf("%s: %d launches, checked after %v", op, launched, checked)
+		}
+		if _, ok, _ := tg.Installed(); !ok || exists(tg.stageDir()) {
+			t.Errorf("%s: installed %v, stage directory left %v", op, ok, exists(tg.stageDir()))
+		}
+		build.Version = "2.0.0+next"
+	}
+}
+
 func TestDesktopCheckRefusesWhatIsNotAnOriginal(t *testing.T) {
 	cases := map[string]func(t *testing.T, tg Target){
 		"too small":    func(t *testing.T, tg Target) { write(t, tg.Exe, machO(10, ""), 0o755) },
@@ -245,11 +289,14 @@ func TestDesktopCheckRemovesLeftovers(t *testing.T) {
 	before := snapshot(t, tg.Root)
 	write(t, tg.stagedPath(), "half a shim", 0o755)
 	write(t, tg.realStagedPath(), "half a copy", 0o755)
+	// Builds up to 0.1.0+ba04be6 staged inside the bundle.
+	write(t, tg.Exe+".staged", "half a shim", 0o755)
+	write(t, tg.Exe+".real.staged", "half a copy", 0o755)
 	var out bytes.Buffer
 	if _, err := Install(tg, fakeSelf(t, home), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "removed leftover claude.real.staged, claude.staged") {
+	if !strings.Contains(out.String(), "removed leftover claude.real.staged, claude.staged, claude.staged; ") {
 		t.Errorf("leftovers not reported:\n%s", out.String())
 	}
 	if err := Uninstall(tg, nil); err != nil {

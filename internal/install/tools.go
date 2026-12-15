@@ -181,9 +181,10 @@ func copyWithCp(ctx context.Context, dst string, args ...string) error {
 }
 
 // sign signs path ad hoc with the hardened runtime and the given entitlements, the way
-// Desktop's own CLI is signed apart from the identity.
-func sign(ctx context.Context, path, entitlements string) error {
-	_, err := tool(ctx, codesignTool, "-f", "-s", "-", "--options", "runtime", "--entitlements", entitlements, path)
+// Desktop's own CLI is signed apart from the identity. extra goes to codesign before the path.
+func sign(ctx context.Context, path, entitlements string, extra ...string) error {
+	args := append([]string{"-f", "-s", "-", "--options", "runtime", "--entitlements", entitlements}, extra...)
+	_, err := tool(ctx, codesignTool, append(args, path)...)
 	return err
 }
 
