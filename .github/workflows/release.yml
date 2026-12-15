@@ -21,9 +21,10 @@ jobs:
 
   release:
     needs: checks
-    # The same OS as the machine scripts/release.sh normally runs on, so zip and the Go
-    # toolchain write the same bytes.
-    runs-on: macos-latest
+    # Ubuntu, not macOS: macOS hosted runners never start for this repository. The four binaries
+    # are cross-compiled with CGO off, so the host only decides zip's own bytes; whatever this job
+    # computes is the sha256 the marketplace entry records and the workflow then verifies.
+    runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
       GOTELEMETRY: "off"
@@ -65,7 +66,11 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           zip=build/souffleur-$VERSION.zip
-          got=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+          if command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "$zip" | cut -d' ' -f1)
+          else
+            got=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+          fi
           want=$(jq -r '.plugins[] | select(.name == "souffleur") | .source.sha256' .claude-plugin/marketplace.json)
           echo "rebuilt:          $got"
           echo "marketplace.json: $want"

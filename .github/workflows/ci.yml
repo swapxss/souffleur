@@ -12,12 +12,12 @@ permissions:
 
 jobs:
   go:
-    name: Go on ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: Go
+    # macOS hosted runners never start for this repository — the job waits in the queue and is
+    # cancelled fifteen minutes later without a runner — so the tests run on Ubuntu and the darwin
+    # files are compiled and vetted in the step below instead of executed. The package job
+    # cross-builds the four released binaries either way.
+    runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
       GOTELEMETRY: "off"
@@ -32,6 +32,12 @@ jobs:
           cache: false
       - run: go vet ./...
       - run: go test -race ./...
+      # No macOS runner: compile and vet the darwin side of the tree so a broken build tag or a
+      # darwin-only API still fails here.
+      - name: darwin vet
+        run: |
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=amd64 go vet ./...
       # Ubuntu's sh is dash, the shell Claude Code's /bin/sh -c runs the hook with there.
       - name: launch.sh
         run: sh scripts/test-launch.sh
