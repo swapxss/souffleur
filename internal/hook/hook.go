@@ -207,7 +207,7 @@ func decideDesktop(r *Report, t install.Target, m marker.Marker) {
 	}
 	switch r.Marker.State {
 	case marker.StateUnknownProtocol:
-		r.Error = fmt.Sprintf("the shim speaks marker protocol v=%d; this build understands v=%d and leaves it alone (update the plugin)", m.V, marker.Version)
+		r.Error = fmt.Sprintf("the shim speaks marker protocol v=%d; this build understands v=%d and leaves it alone (update the plugin, or replace the shim with souffleur install)", m.V, marker.Version)
 		return
 	case marker.StateNewerSchema:
 		r.Error = fmt.Sprintf("the shim (build %s) understands config schema %d; this build understands %d and leaves it alone (update the plugin)", m.Build, m.Schema, config.Schema)

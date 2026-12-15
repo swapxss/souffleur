@@ -1444,7 +1444,7 @@ test('formatStatus: a shim with an unknown marker protocol is not called inherit
   const out = formatStatus(
     withReport({
       marker: { ...REPORT.marker, state: 'unknown-protocol', valid: false, v: 2, build: '9.0.0+fffffff' },
-      error: 'the shim speaks marker protocol v=2; this build understands v=1 and leaves it alone (update the plugin)',
+      error: 'the shim speaks marker protocol v=2; this build understands v=1 and leaves it alone (update the plugin, or replace the shim with souffleur install)',
     }),
   )
   expect(out).not.toContain('inherited')

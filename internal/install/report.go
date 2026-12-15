@@ -197,11 +197,13 @@ func describeMarker(rep sessionReport) string {
 	case "inherited":
 		return "inherited from another process, not this session's shim"
 	case "unknown-protocol":
+		// Any v other than the one this build speaks lands here, from a shim newer or older than
+		// this binary, so neither direction is claimed.
 		v := "a marker protocol this build does not know"
 		if m.V != 0 {
 			v = fmt.Sprintf("marker protocol v=%d", m.V)
 		}
-		return "a newer shim with " + v + " runs this session; left alone, update the plugin"
+		return "a shim with " + v + " runs this session; left alone, update the plugin or replace the shim with souffleur install"
 	case "newer-schema":
 		schema := ""
 		if m.Schema != 0 {
